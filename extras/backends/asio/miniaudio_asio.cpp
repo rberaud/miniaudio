@@ -5,6 +5,13 @@ This file must be compiled as C++, with the `common` folder of the Steinberg ASI
 It only depends on the public API of miniaudio.h. The coding style follows the rest of miniaudio as far as
 C++ allows. Only the "Backend Callbacks" section and ma_asio_context_init() depend on the custom backend
 interface of this version of miniaudio, which keeps a port to a future backend interface contained.
+
+License
+-------
+Same terms as miniaudio: public domain (Unlicense) or MIT No Attribution, whichever you prefer. See the
+LICENSE file at the root of the repository.
+This covers this file only. The Steinberg ASIO SDK it is compiled against has its own license, which
+applies to anything built with it: see the README in extras/backends/asio.
 */
 #ifndef miniaudio_asio_cpp
 #define miniaudio_asio_cpp

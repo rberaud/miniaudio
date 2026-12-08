@@ -54,6 +54,11 @@ Build options
   - MA_DEVICE_EXT_ASIO   Forward to the ASIO backend for ASIO devices. Requires miniaudio_asio.cpp to be
                          part of the build (it can itself be compiled with MA_NO_ASIO). Without this option
                          nothing here refers to ASIO.
+
+License
+-------
+Same terms as miniaudio: public domain (Unlicense) or MIT No Attribution, whichever you prefer. See the
+LICENSE file at the root of the repository.
 */
 #ifndef miniaudio_device_ext_h
 #define miniaudio_device_ext_h

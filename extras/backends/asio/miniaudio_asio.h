@@ -53,6 +53,13 @@ Build options
   - MA_NO_ASIO      Disables the backend. Everything still compiles and links, but
                     `ma_asio_context_init()` always returns MA_NO_BACKEND. The ASIO SDK is not needed.
   - MA_ENABLE_ASIO  Enables the backend when `MA_ENABLE_ONLY_SPECIFIC_BACKENDS` is defined.
+
+License
+-------
+Same terms as miniaudio: public domain (Unlicense) or MIT No Attribution, whichever you prefer. See the
+LICENSE file at the root of the repository.
+This covers this file only. The Steinberg ASIO SDK it is compiled against has its own license, which
+applies to anything built with it: see the README in extras/backends/asio.
 */
 #ifndef miniaudio_asio_h
 #define miniaudio_asio_h

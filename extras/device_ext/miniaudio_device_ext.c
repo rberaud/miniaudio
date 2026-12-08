@@ -3,6 +3,11 @@ Device extras for miniaudio. See miniaudio_device_ext.h.
 
 Plain C, also valid C++. Everything specific to one backend is in its own section, and every section falls
 back on the "Stand-ins" section, which only uses what miniaudio knows about a device.
+
+License
+-------
+Same terms as miniaudio: public domain (Unlicense) or MIT No Attribution, whichever you prefer. See the
+LICENSE file at the root of the repository.
 */
 #ifndef miniaudio_device_ext_c
 #define miniaudio_device_ext_c

@@ -17,9 +17,23 @@ Requirements
   three headers from its `common` folder are used (`asio.h`, `asiosys.h`, `iasiodrv.h`); none of the SDK's
   source files are compiled.
 
-Use of the ASIO SDK is subject to Steinberg's license (their proprietary ASIO license, or GPLv3). Check
-which one applies to your project before you distribute anything built with this backend. "ASIO" is a
-trademark of Steinberg Media Technologies GmbH.
+### License
+
+The files in this folder are released under the same terms as miniaudio: public domain (Unlicense) or MIT
+No Attribution, whichever you prefer (see the `LICENSE` file at the root of the repository). They contain
+no code from the ASIO SDK.
+
+The ASIO SDK itself is Steinberg's, and its license applies to anything you build with it. It offers two
+options, and you have to pick one before you distribute a program built with this backend:
+
+- **The Steinberg ASIO license (proprietary).** Before publishing, you need the ASIO SDK License Agreement
+  signed by Steinberg. It comes with rules on how the ASIO name and logo are used.
+- **GPL version 3.** No agreement to sign, but the program you distribute then has to be GPLv3 itself.
+
+Publishing this source code without the SDK requires neither. This is a summary, not legal advice: read
+the `LICENSE.txt` and the licensing agreement which come with the SDK.
+
+"ASIO" is a trademark of Steinberg Media Technologies GmbH.
 
 
 Building

@@ -10,6 +10,11 @@ What the layer answers on an ASIO device is tested with the ASIO backend, in
 extras/backends/asio/tests/asio_test.cpp.
 
 Like every other miniaudio test, this is compiled as a single translation unit.
+
+License
+-------
+Same terms as miniaudio: public domain (Unlicense) or MIT No Attribution, whichever you prefer. See the
+LICENSE file at the root of the repository.
 */
 #include "../../../miniaudio.c"
 #include "../miniaudio_device_ext.c"

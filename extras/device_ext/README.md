@@ -130,6 +130,15 @@ Where it has been run:
 | macOS, iOS, BSD, Web | - | not compiled, not run |
 
 
+License
+-------
+Same terms as miniaudio: public domain (Unlicense) or MIT No Attribution, whichever you prefer. See the
+`LICENSE` file at the root of the repository.
+
+When built with `MA_DEVICE_EXT_ASIO`, the program also contains the ASIO backend, and the license of the
+Steinberg ASIO SDK applies to it: see the [ASIO backend](../backends/asio/README.md).
+
+
 Keeping it up to date with miniaudio
 ------------------------------------
 The whole layer lives in this folder. The only change outside of it is a block at the end of the root

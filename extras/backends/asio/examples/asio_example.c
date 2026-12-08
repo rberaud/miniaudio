@@ -11,6 +11,13 @@ the buffer size or the sample rate in there and press Enter again: the driver is
 and audio carries on with the new settings.
 
 This is a C program. Only miniaudio_asio.cpp needs to be compiled as C++.
+
+License
+-------
+Same terms as miniaudio: public domain (Unlicense) or MIT No Attribution, whichever you prefer. See the
+LICENSE file at the root of the repository.
+This covers this file only. The Steinberg ASIO SDK it is compiled against has its own license, which
+applies to anything built with it: see the README in extras/backends/asio.
 */
 #include "../miniaudio_asio.h"
 

@@ -10,6 +10,13 @@ Each input channel carries a known pattern which encodes both the channel index 
 swapped channel, a dropped frame or a wrong sample conversion are all detected.
 
 Like every other miniaudio test, this is compiled as a single translation unit.
+
+License
+-------
+Same terms as miniaudio: public domain (Unlicense) or MIT No Attribution, whichever you prefer. See the
+LICENSE file at the root of the repository.
+This covers this file only. The Steinberg ASIO SDK it is compiled against has its own license, which
+applies to anything built with it: see the README in extras/backends/asio.
 */
 #include "../../../../miniaudio.c"
 #include "../miniaudio_asio.cpp"
