@@ -923,3 +923,10 @@ if(MINIAUDIO_INSTALL)
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
 endif()
+
+
+# ASIO backend (optional, Windows only, requires the Steinberg ASIO SDK). See extras/backends/asio/README.md.
+option(MINIAUDIO_ASIO "Build the ASIO backend. Requires MINIAUDIO_ASIO_SDK_DIR or the ASIOSDK_DIR environment variable." OFF)
+if(MINIAUDIO_ASIO)
+    add_subdirectory(extras/backends/asio)
+endif()
