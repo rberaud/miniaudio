@@ -341,6 +341,122 @@ static ma_result ma_device_ext__get_dropout_count__aaudio(ma_device* pDevice, ma
 #endif
 
 
+/**************************************************************************************************************
+
+PulseAudio and JACK
+
+Neither keeps a count, but both tell a client when its audio ran dry, through a function the client
+registers: PulseAudio per playback stream (it has nothing of the kind for capture), JACK for the whole
+server. miniaudio does not register one, so the slot is free. The function which registers it is looked up
+by name in the library miniaudio has already loaded, so nothing here needs the PulseAudio or JACK headers.
+
+Both only accept the registration safely while the device is stopped, which is when a monitor is attached.
+
+**************************************************************************************************************/
+#if defined(MA_SUPPORT_PULSEAUDIO) || defined(MA_SUPPORT_JACK)
+#define MA_DEVICE_EXT_HAS_DROPOUT_HOOK
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
+
+static void ma_device_ext__on_backend_dropout(ma_device_ext_monitor* pMonitor);     /* In the monitor section. */
+
+static ma_proc ma_device_ext__find_symbol(ma_handle hLibrary, const char* pName)
+{
+#if defined(_WIN32)
+    if (hLibrary == NULL) {
+        return NULL;
+    }
+
+    return (ma_proc)GetProcAddress((HMODULE)hLibrary, pName);
+#else
+    ma_proc proc = NULL;
+    void* pSymbol;
+
+    if (hLibrary == NULL) {
+    #if defined(RTLD_DEFAULT)
+        hLibrary = (ma_handle)RTLD_DEFAULT;     /* miniaudio was built with MA_NO_RUNTIME_LINKING: the library is linked in. */
+    #else
+        return NULL;
+    #endif
+    }
+
+    pSymbol = dlsym((void*)hLibrary, pName);
+    memcpy(&proc, &pSymbol, sizeof(proc));      /* ISO C has no cast from an object pointer to a function pointer. */
+
+    return proc;
+#endif
+}
+
+#if defined(MA_SUPPORT_PULSEAUDIO)
+typedef void (* ma_device_ext_pa_stream_notify_proc)(void* pStream, void* pUserData);
+typedef void (* ma_device_ext_pa_stream_set_underflow_callback_proc)(void* pStream, ma_device_ext_pa_stream_notify_proc callback, void* pUserData);
+
+static void ma_device_ext__on_underflow__pulse(void* pStream, void* pUserData)
+{
+    (void)pStream;
+    ma_device_ext__on_backend_dropout((ma_device_ext_monitor*)pUserData);
+}
+#endif
+
+#if defined(MA_SUPPORT_JACK)
+typedef int (* ma_device_ext_jack_xrun_proc)(void* pUserData);
+typedef int (* ma_device_ext_jack_set_xrun_callback_proc)(void* pClient, ma_device_ext_jack_xrun_proc callback, void* pUserData);
+
+static int ma_device_ext__on_xrun__jack(void* pUserData)
+{
+    ma_device_ext__on_backend_dropout((ma_device_ext_monitor*)pUserData);
+    return 0;
+}
+#endif
+
+/* Whether the system reports dropouts for this device. */
+static ma_bool32 ma_device_ext__has_dropout_hook(ma_device* pDevice)
+{
+#if defined(MA_SUPPORT_PULSEAUDIO)
+    if (pDevice->pContext->backend == ma_backend_pulseaudio) {
+        return pDevice->pulse.pStreamPlayback != NULL && ma_device_ext__find_symbol(pDevice->pContext->pulse.pulseSO, "pa_stream_set_underflow_callback") != NULL;
+    }
+#endif
+#if defined(MA_SUPPORT_JACK)
+    if (pDevice->pContext->backend == ma_backend_jack) {
+        return pDevice->jack.pClient != NULL && ma_device_ext__find_symbol(pDevice->pContext->jack.jackSO, "jack_set_xrun_callback") != NULL;
+    }
+#endif
+
+    return MA_FALSE;
+}
+
+/* Has the system report the dropouts of the device to the monitor. NULL puts things back as they were. */
+static ma_bool32 ma_device_ext__set_dropout_hook(ma_device* pDevice, ma_device_ext_monitor* pMonitor)
+{
+    if (!ma_device_ext__has_dropout_hook(pDevice)) {
+        return MA_FALSE;
+    }
+
+#if defined(MA_SUPPORT_PULSEAUDIO)
+    if (pDevice->pContext->backend == ma_backend_pulseaudio) {
+        ma_proc proc = ma_device_ext__find_symbol(pDevice->pContext->pulse.pulseSO, "pa_stream_set_underflow_callback");
+
+        ((ma_device_ext_pa_stream_set_underflow_callback_proc)proc)(pDevice->pulse.pStreamPlayback, (pMonitor != NULL) ? ma_device_ext__on_underflow__pulse : NULL, pMonitor);
+
+        return MA_TRUE;
+    }
+#endif
+#if defined(MA_SUPPORT_JACK)
+    if (pDevice->pContext->backend == ma_backend_jack) {
+        ma_proc proc = ma_device_ext__find_symbol(pDevice->pContext->jack.jackSO, "jack_set_xrun_callback");
+
+        /* Refused by JACK when the client is active, which is the case of a device which was not stopped. */
+        return ((ma_device_ext_jack_set_xrun_callback_proc)proc)(pDevice->jack.pClient, (pMonitor != NULL) ? ma_device_ext__on_xrun__jack : NULL, pMonitor) == 0;
+    }
+#endif
+
+    return MA_FALSE;
+}
+#endif  /* PulseAudio, JACK */
+
+
 /*
 The number of dropouts counted by the system for the device, on the backends which have such a counter and
 can be asked at any time, including from the data callback. ASIO is not one of them: its driver reports
@@ -460,7 +576,17 @@ MA_API ma_device_ext_source ma_device_ext_get_source(ma_device* pDevice, ma_devi
         {
             ma_uint32 count;
 
-            return (ma_device_ext__get_backend_dropout_count(pDevice, &count) == MA_SUCCESS) ? ma_device_ext_source_backend : ma_device_ext_source_estimated;
+            if (ma_device_ext__get_backend_dropout_count(pDevice, &count) == MA_SUCCESS) {
+                return ma_device_ext_source_backend;
+            }
+
+        #if defined(MA_DEVICE_EXT_HAS_DROPOUT_HOOK)
+            if (ma_device_ext__has_dropout_hook(pDevice)) {
+                return ma_device_ext_source_backend;
+            }
+        #endif
+
+            return ma_device_ext_source_estimated;
         }
 
         /* Whether the system answers depends on the device, so the way to know is to ask. */
@@ -873,6 +999,23 @@ static void ma_device_ext__on_notification(const ma_device_notification* pNotifi
     }
 }
 
+#if defined(MA_DEVICE_EXT_HAS_DROPOUT_HOOK)
+/* PulseAudio calls this from the thread which runs the data callback, JACK from a thread of its own. */
+static void ma_device_ext__on_backend_dropout(ma_device_ext_monitor* pMonitor)
+{
+    /*
+    Only while audio is flowing. A stream which is being stopped is left to run dry on purpose, and JACK
+    reports the dropouts of the whole server, whether or not this device is playing.
+    */
+    if (pMonitor == NULL || pMonitor->pDevice == NULL || pMonitor->needsResync || ma_device_get_state(pMonitor->pDevice) != ma_device_state_started) {
+        return;
+    }
+
+    pMonitor->dropoutCount += 1;
+    ma_device_ext__fire_event(pMonitor, ma_device_ext_event_type_dropout);
+}
+#endif
+
 #if defined(MA_DEVICE_EXT_ASIO)
 static void ma_device_ext__on_asio_event(ma_device* pDevice, ma_asio_event_type type, void* pUserData)
 {
@@ -921,7 +1064,7 @@ MA_API ma_result ma_device_ext_monitor_init(ma_device* pDevice, ma_device_ext_ev
     pMonitor->onNotificationOriginal = pDevice->onNotification;
     pMonitor->isASIO                 = ma_device_ext__is_asio(pDevice);
     pMonitor->usesBackendCounter     = ma_device_ext__get_backend_dropout_count(pDevice, &pMonitor->lastBackendCount) == MA_SUCCESS;
-    pMonitor->isWatchingCallbacks    = pMonitor->usesBackendCounter || ma_device_ext_get_source(pDevice, ma_device_ext_feature_dropouts) != ma_device_ext_source_backend;
+    pMonitor->isWatchingCallbacks    = !(pMonitor->isASIO && ma_device_ext_get_source(pDevice, ma_device_ext_feature_dropouts) == ma_device_ext_source_backend);
     pMonitor->needsResync            = MA_TRUE;
 
     ma_spinlock_lock(&g_maDeviceExtMonitorLock);
@@ -949,6 +1092,14 @@ MA_API ma_result ma_device_ext_monitor_init(ma_device* pDevice, ma_device_ext_ev
         memset(pMonitor, 0, sizeof(*pMonitor));
         return result;
     }
+
+#if defined(MA_DEVICE_EXT_HAS_DROPOUT_HOOK)
+    /* Where the system reports dropouts, its reports are what is counted. Should it refuse, they are estimated. */
+    if (ma_device_ext__set_dropout_hook(pDevice, pMonitor)) {
+        pMonitor->hasDropoutHook     = MA_TRUE;
+        pMonitor->usesBackendCounter = MA_TRUE;
+    }
+#endif
 
     if (pMonitor->isWatchingCallbacks) {
         pDevice->onData = ma_device_ext__on_data;
@@ -979,6 +1130,12 @@ MA_API void ma_device_ext_monitor_uninit(ma_device_ext_monitor* pMonitor)
 #if defined(MA_DEVICE_EXT_ASIO)
     if (pMonitor->isASIO) {
         ma_asio_device_set_event_callback(pDevice, NULL, NULL);
+    }
+#endif
+
+#if defined(MA_DEVICE_EXT_HAS_DROPOUT_HOOK)
+    if (pMonitor->hasDropoutHook) {
+        ma_device_ext__set_dropout_hook(pDevice, NULL);
     }
 #endif
 

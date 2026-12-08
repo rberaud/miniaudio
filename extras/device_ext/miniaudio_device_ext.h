@@ -31,9 +31,11 @@ What each backend really answers
     latency               driver      system (**) stand-in (computed from the buffer size)
     clock sources         driver      stand-in    stand-in (a single "Internal" source)
     settings window       driver      system      none (the Windows backends open the Windows sound settings)
-    dropouts              driver (*)  estimated   estimated; AAudio (Android): counted by the system
+    dropouts              driver (*)  estimated   estimated; AAudio (Android), PulseAudio and JACK: system (***)
 
     (*)  When the driver reports them, which is optional in ASIO. Estimated otherwise.
+    (***) AAudio counts them. PulseAudio reports them for playback only: a capture-only device is estimated.
+          JACK reports those of the whole server, which every client hears.
     (**) When the device's driver gives Windows a figure, which many do not. Stand-in otherwise.
 
 Estimated dropouts
@@ -223,7 +225,8 @@ typedef struct ma_device_ext_monitor
     ma_device_notification_proc onNotificationOriginal;
     ma_bool32 isASIO;
     ma_bool32 isWatchingCallbacks;              /* The monitor sits in front of the data callback. */
-    ma_bool32 usesBackendCounter;               /* The system counts dropouts itself, and its count is the one reported. */
+    ma_bool32 usesBackendCounter;               /* The system counts or reports dropouts itself, and that is what is reported. */
+    ma_bool32 hasDropoutHook;                   /* The system was asked to report dropouts to this monitor (PulseAudio, JACK). */
     ma_uint32 lastBackendCount;
     volatile ma_uint32 dropoutCount;
     volatile ma_uint32 timingDropoutCount;      /* What timing the callbacks finds, whether or not it is what gets reported. */

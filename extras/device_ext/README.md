@@ -23,14 +23,18 @@ and builds wherever miniaudio does.
 
 What each backend really answers
 --------------------------------
-| | ASIO | WASAPI (Windows) | AAudio (Android) | Every other backend |
-| --- | --- | --- | --- | --- |
-| Channel names | driver | stand-in | stand-in | stand-in: "Input 1", "Output 2" |
-| Buffer size range | driver | system | stand-in | stand-in: the current size is the only choice |
-| Latency | driver | system, when the device's driver gives Windows a figure; stand-in otherwise | stand-in | stand-in: the size of the device buffer |
-| Clock sources | driver | stand-in | stand-in | stand-in: a single "Internal" source |
-| Settings window | manufacturer's control panel | Windows sound settings | none | none (DirectSound and WinMM: Windows sound settings) |
-| Dropouts | driver, when it reports them; estimated otherwise | estimated | counted by the system | estimated |
+| | ASIO | WASAPI (Windows) | AAudio (Android) | PulseAudio, JACK | Every other backend |
+| --- | --- | --- | --- | --- | --- |
+| Channel names | driver | stand-in | stand-in | stand-in | stand-in: "Input 1", "Output 2" |
+| Buffer size range | driver | system | stand-in | stand-in | stand-in: the current size is the only choice |
+| Latency | driver | system, when the device's driver gives Windows a figure; stand-in otherwise | stand-in | stand-in | stand-in: the size of the device buffer |
+| Clock sources | driver | stand-in | stand-in | stand-in | stand-in: a single "Internal" source |
+| Settings window | manufacturer's control panel | Windows sound settings | none | none | none (DirectSound and WinMM: Windows sound settings) |
+| Dropouts | driver, when it reports them; estimated otherwise | estimated | counted by the system | reported by the system | estimated |
+
+PulseAudio reports dropouts for playback only: a capture-only device is estimated. JACK reports those of
+the whole server, which is what every one of its clients hears, and reports one per missed cycle: a single
+long stall counts for several.
 
 `ma_device_ext_get_source()` returns the cell of this table for a given device: `backend` (the real answer),
 `estimated` (a stand-in) or `none`.
@@ -104,7 +108,13 @@ Tests
 no audio hardware: stand-in answers, estimated dropouts (the test stalls its own callback), start and stop
 not being mistaken for a dropout, callbacks put back when the monitor is detached. Its second part opens the
 default playback device of the machine's real audio system and checks what that backend is supposed to
-answer; it is skipped, and says so, on a machine without audio.
+answer, then stalls one callback for a second and prints what gets reported; it is skipped, and says so, on
+a machine without audio. Pass the name of a backend to the test program to exercise another one than the
+default, for example `miniaudio_device_ext_test JACK`.
+
+The parts which estimate dropouts measure real time. On a machine which itself freezes for a third of a
+second during the test, they count that freeze and fail; this was seen once, on the first run after
+starting a virtual machine.
 
 What the layer answers on an ASIO device is tested with the ASIO backend, against its simulated driver.
 
@@ -113,7 +123,8 @@ Where it has been run:
 | Platform | Backend exercised | Result |
 | --- | --- | --- |
 | Windows 11, Visual Studio 2022, 32 and 64 bit | null, WASAPI (real device), ASIO (simulated driver) | passes |
-| Linux, gcc (WSL 2), C89 pedantic and C++ | null only: no audio library was installed | passes; no real Linux backend exercised yet |
+| Linux, gcc (WSL 2, Ubuntu 22.04), C89 pedantic and C++ | null, PulseAudio (the WSLg server), JACK (jackd with its dummy driver), ALSA (through its PulseAudio plugin) | passes; none of these is a real sound card, so the figures say nothing about real hardware |
+| Linux, ALSA on a real sound card; PipeWire | - | not run |
 | Android 14, x86_64 emulator, NDK clang | null, AAudio | passes |
 | Android arm64 | - | compiles; not run on a device |
 | macOS, iOS, BSD, Web | - | not compiled, not run |
@@ -131,8 +142,8 @@ if(MINIAUDIO_DEVICE_EXT)
 endif()
 ```
 
-The stand-ins only use miniaudio's public API. The real answers for WASAPI and AAudio read the backend's
-own handles from the `ma_device` structure (`pDevice->wasapi`, `pDevice->aaudio`), and the monitor swaps
-`pDevice->onData` and `pDevice->onNotification`. miniaudio 0.12 reorganizes that structure, so these two
-parts are what will need rework when porting: the sections named "WASAPI", "AAudio" and "Monitor" in
-`miniaudio_device_ext.c`.
+The stand-ins only use miniaudio's public API. The real answers for WASAPI, AAudio, PulseAudio and JACK
+read the backend's own handles from the `ma_device` structure (`pDevice->wasapi`, `pDevice->aaudio`,
+`pDevice->pulse`, `pDevice->jack`), and the monitor swaps `pDevice->onData` and `pDevice->onNotification`.
+miniaudio 0.12 reorganizes that structure, so these parts are what will need rework when porting: the
+sections named "WASAPI", "AAudio", "PulseAudio and JACK" and "Monitor" in `miniaudio_device_ext.c`.

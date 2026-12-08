@@ -319,7 +319,7 @@ static void test_monitor_limit(void)
 }
 
 /* The machine's own audio system, whichever it is. Needs a working playback device, and is skipped without one. */
-static void test_real_backend(void)
+static void test_real_backend(const char* pBackendName)
 {
     ma_context context;
     ma_device device;
@@ -332,12 +332,22 @@ static void test_real_backend(void)
     ma_uint32 outputLatency;
     char name[MA_DEVICE_EXT_NAME_CAP];
     ma_bool32 isWASAPI;
+    ma_bool32 reportsDropouts;
+    ma_backend backend = ma_backend_null;
+    ma_uint32 dropoutsBefore;
+    ma_uint32 timingBefore;
 
     printf("The audio system of this machine\n");
 
     memset(&state, 0, sizeof(state));
 
-    if (ma_context_init(NULL, 0, NULL, &context) != MA_SUCCESS) {
+    if (pBackendName != NULL && ma_get_backend_from_name(pBackendName, &backend) != MA_SUCCESS) {
+        printf("  FAILED: \"%s\" is not the name of a backend.\n", pBackendName);
+        g_failureCount += 1;
+        return;
+    }
+
+    if (ma_context_init((pBackendName != NULL) ? &backend : NULL, (pBackendName != NULL) ? 1 : 0, NULL, &context) != MA_SUCCESS) {
         printf("  SKIPPED: no audio system could be initialized.\n");
         return;
     }
@@ -358,7 +368,8 @@ static void test_real_backend(void)
         return;
     }
 
-    isWASAPI = (context.backend == ma_backend_wasapi);
+    isWASAPI        = (context.backend == ma_backend_wasapi);
+    reportsDropouts = (context.backend == ma_backend_aaudio || context.backend == ma_backend_pulseaudio || context.backend == ma_backend_jack);
 
     printf("  Backend: %s. Device: %s, %u Hz, %u channels.\n", ma_get_backend_name(context.backend), device.playback.name, device.playback.internalSampleRate, device.playback.internalChannels);
 
@@ -396,9 +407,24 @@ static void test_real_backend(void)
     CHECK_RESULT(ma_device_stop(&device), MA_SUCCESS);
     CHECK(state.callbackCount > 0);
     source = ma_device_ext_get_source(&device, ma_device_ext_feature_dropouts);
-    CHECK(source == ma_device_ext_source_estimated || (context.backend == ma_backend_aaudio && source == ma_device_ext_source_backend));
+    CHECK(source == ((reportsDropouts) ? ma_device_ext_source_backend : ma_device_ext_source_estimated));
     printf("  %u callbacks in 2 seconds. Dropouts: %u (%s). Timing the callbacks finds %u.\n", state.callbackCount, ma_device_ext_monitor_get_dropout_count(&monitor), source_name(source), monitor.timingDropoutCount);
     CHECK(state.eventCounts[ma_device_ext_event_type_dropout] <= ma_device_ext_monitor_get_dropout_count(&monitor));
+
+    /*
+    The same again with a callback which stalls for a second, as an overloaded application would: a real
+    dropout, though of silence. Printed, not checked: how a system reacts to it is its own business.
+    */
+    dropoutsBefore = ma_device_ext_monitor_get_dropout_count(&monitor);
+    timingBefore   = monitor.timingDropoutCount;
+    state.stallInMilliseconds = 1000;
+    state.stallOnCallback     = state.callbackCount + 10;
+    CHECK_RESULT(ma_device_start(&device), MA_SUCCESS);
+    ma_sleep(2500);
+    CHECK_RESULT(ma_device_stop(&device), MA_SUCCESS);
+    printf("  After a callback stalled for 1 second. Dropouts: %u (%s). Timing the callbacks finds %u.\n", ma_device_ext_monitor_get_dropout_count(&monitor) - dropoutsBefore, source_name(source), monitor.timingDropoutCount - timingBefore);
+    CHECK(state.eventCounts[ma_device_ext_event_type_dropout] <= ma_device_ext_monitor_get_dropout_count(&monitor));
+
     ma_device_ext_monitor_uninit(&monitor);
 
     ma_device_uninit(&device);
@@ -407,13 +433,10 @@ static void test_real_backend(void)
 
 int main(int argc, char** argv)
 {
-    (void)argc;
-    (void)argv;
-
     test_stand_ins();
     test_estimated_dropouts();
     test_monitor_limit();
-    test_real_backend();
+    test_real_backend((argc > 1) ? argv[1] : NULL);     /* The name of a backend, to test another one than the machine's default. */
 
     printf("\n%d checks, %d failed.\n", g_checkCount, g_failureCount);
 
