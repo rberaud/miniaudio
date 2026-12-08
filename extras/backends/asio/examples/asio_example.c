@@ -6,6 +6,8 @@ Demonstrates the ASIO backend, and doubles as a manual check against real hardwa
                                     and displays a peak meter for each input. Outputs stay silent.
     asio_example <index> <output>   Same, and plays a quiet sine wave on the given output channel (1 based).
 
+While a driver is open, typing p then Enter opens the control panel supplied by its manufacturer.
+
 This is a C program. Only miniaudio_asio.cpp needs to be compiled as C++.
 */
 #include "../miniaudio_asio.h"
@@ -99,6 +101,43 @@ static void print_device_list(ma_context* pContext, ma_device_info* pPlaybackInf
                 printf(" %u", playbackInfo.nativeDataFormats[iFormat].sampleRate);
             }
             printf("\n");
+        }
+
+        {
+            ma_asio_buffer_size_range range;
+            ma_asio_clock_source clockSources[MA_ASIO_MAX_CLOCK_SOURCES];
+            ma_uint32 clockSourceCount = 0;
+            ma_uint32 iClockSource;
+
+            if (ma_asio_get_buffer_size_range(pContext, &pPlaybackInfos[iDevice].id, &range) == MA_SUCCESS) {
+                printf("       Buffer size: %u frames, selectable from %u to %u", range.preferredSizeInFrames, range.minSizeInFrames, range.maxSizeInFrames);
+                if (range.granularity > 0) {
+                    printf(" in steps of %d\n", (int)range.granularity);
+                } else if (range.granularity == -1) {
+                    printf(" in powers of two\n");
+                } else {
+                    printf("\n");
+                }
+            }
+
+            if (ma_asio_get_clock_sources(pContext, &pPlaybackInfos[iDevice].id, clockSources, MA_ASIO_MAX_CLOCK_SOURCES, &clockSourceCount) == MA_SUCCESS) {
+                for (iClockSource = 0; iClockSource < clockSourceCount && iClockSource < MA_ASIO_MAX_CLOCK_SOURCES; iClockSource += 1) {
+                    printf("       Clock source %u: %s%s\n", clockSources[iClockSource].index, clockSources[iClockSource].name, clockSources[iClockSource].isCurrent ? " (current)" : "");
+                }
+            }
+        }
+    }
+}
+
+/* Prints the names the driver gives to the channels of an open device. */
+static void print_channel_names(ma_device* pDevice, ma_device_type deviceType, const char* pLabel, ma_uint32 channelCount)
+{
+    ma_uint32 iChannel;
+
+    for (iChannel = 0; iChannel < channelCount; iChannel += 1) {
+        char name[MA_ASIO_NAME_CAP];
+        if (ma_asio_device_get_channel_name(pDevice, deviceType, iChannel, name, sizeof(name)) == MA_SUCCESS) {
+            printf("    %s %2u: %s\n", pLabel, iChannel + 1, name);
         }
     }
 }
@@ -201,6 +240,10 @@ int main(int argc, char** argv)
     printf("  Sample rate:  %u Hz\n", device.sampleRate);
     printf("  Buffer size:  %u frames\n", device.playback.internalPeriodSizeInFrames);
     printf("  Latency:      %u frames in, %u frames out\n", inputLatency, outputLatency);
+    if (hasInputs) {
+        print_channel_names(&device, ma_device_type_capture, "Input ", device.capture.channels);
+    }
+    print_channel_names(&device, ma_device_type_playback, "Output", device.playback.channels);
     if (state.hasTone) {
         if (state.toneChannel < device.playback.channels) {
             printf("  Playing a 440 Hz tone on output %u.\n", state.toneChannel + 1);
@@ -217,13 +260,24 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    printf("\nPress Enter to print the input levels, or type q then Enter to quit.\n");
+    printf("\nPress Enter to print the input levels. Type p then Enter to open the driver's control panel, q then Enter to quit.\n");
     for (;;) {
         char line[64];
         ma_uint32 iChannel;
 
         if (fgets(line, sizeof(line), stdin) == NULL || line[0] == 'q') {
             break;
+        }
+
+        if (line[0] == 'p') {
+            /* Does not wait for the panel to be closed: audio and this prompt both keep going. */
+            result = ma_asio_device_show_control_panel(&device);
+            printf("  Control panel requested: %s\n", ma_result_description(result));
+            continue;
+        }
+
+        if (ma_asio_device_is_control_panel_open(&device)) {
+            printf("  The driver's control panel is open.\n");
         }
 
         if (ma_asio_device_is_reset_requested(&device)) {

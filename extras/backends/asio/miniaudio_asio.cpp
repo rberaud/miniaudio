@@ -60,47 +60,63 @@ instantiating an ASIO driver fails outright.
 So every driver gets a thread of its own. The driver is created, configured, started, stopped and released
 from that thread only. Other threads hand it work and wait for the result. The one exception is
 outputReady(), which ASIO defines as being called from the driver's audio callback.
+
+Work is handed over as window messages to a hidden window owned by the thread, rather than through events.
+This matters for the driver's control panel: many drivers display it as a modal dialog, which means their
+controlPanel() method does not return until the user closes the window. A modal dialog still dispatches
+window messages though, so work keeps being processed while the panel is open, and a device can be stopped,
+started or queried with the user still looking at the panel.
 *****************************************************************************************************/
 typedef void (* ma_asio_thread_proc)(void* pUserData);
+
+#define MA_ASIO_WM_RUN  (WM_APP + 1)    /* wParam is a ma_asio_thread_proc, lParam its user data. */
+#define MA_ASIO_WM_QUIT (WM_APP + 2)
 
 typedef struct ma_asio_thread
 {
     HANDLE hThread;
     DWORD threadID;
-    HANDLE hCommandEvent;   /* Signalled when there is work to do, or when it is time to quit. */
-    HANDLE hDoneEvent;      /* Signalled when the thread is ready, and each time a piece of work is finished. */
-    CRITICAL_SECTION lock;  /* One caller at a time. */
-    ma_asio_thread_proc proc;
-    void* pUserData;
-    ma_bool32 isQuitting;
+    HWND hWnd;              /* Message-only window. Receives the work to do. */
+    HANDLE hReadyEvent;     /* Signalled once the thread is ready to receive work, or has failed to get there. */
 } ma_asio_thread;
+
+static LRESULT CALLBACK ma_asio_thread__window_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    if (msg == MA_ASIO_WM_RUN) {
+        ((ma_asio_thread_proc)wParam)((void*)lParam);
+        return 1;
+    }
+
+    if (msg == MA_ASIO_WM_QUIT) {
+        DestroyWindow(hWnd);    /* Discards any work which was posted and not yet processed. */
+        PostQuitMessage(0);
+        return 1;
+    }
+
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
 
 static DWORD WINAPI ma_asio_thread__main(LPVOID pParam)
 {
     ma_asio_thread* pThread = (ma_asio_thread*)pParam;
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    HWND hWnd;
     MSG msg;
 
-    PeekMessageW(&msg, NULL, WM_USER, WM_USER, PM_NOREMOVE);    /* Makes sure the thread has a message queue before anything can post to it. */
-    SetEvent(pThread->hDoneEvent);
+    /* A predefined window class with our own window procedure, which saves registering a class. */
+    hWnd = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    if (hWnd != NULL) {
+        SetWindowLongPtrW(hWnd, GWLP_WNDPROC, (LONG_PTR)ma_asio_thread__window_proc);
+    }
 
-    for (;;) {
-        DWORD waitResult = MsgWaitForMultipleObjects(1, &pThread->hCommandEvent, FALSE, INFINITE, QS_ALLINPUT);
-        if (waitResult == WAIT_OBJECT_0) {
-            if (pThread->isQuitting) {
-                break;
-            }
+    pThread->hWnd = hWnd;
+    SetEvent(pThread->hReadyEvent);
 
-            pThread->proc(pThread->pUserData);
-            SetEvent(pThread->hDoneEvent);
-        } else if (waitResult == WAIT_OBJECT_0 + 1) {
-            /* Window messages. Drivers rely on these for their control panel and for their own housekeeping. */
-            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        } else {
-            break;
+    if (hWnd != NULL) {
+        /* Drivers rely on window messages being processed for their control panel and for their own housekeeping. */
+        while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
     }
 
@@ -115,27 +131,27 @@ static ma_result ma_asio_thread_init(ma_asio_thread* pThread)
 {
     memset(pThread, 0, sizeof(*pThread));
 
-    pThread->hCommandEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
-    pThread->hDoneEvent    = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (pThread->hCommandEvent == NULL || pThread->hDoneEvent == NULL) {
-        if (pThread->hCommandEvent != NULL) { CloseHandle(pThread->hCommandEvent); }
-        if (pThread->hDoneEvent    != NULL) { CloseHandle(pThread->hDoneEvent);    }
-        memset(pThread, 0, sizeof(*pThread));
+    pThread->hReadyEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (pThread->hReadyEvent == NULL) {
         return MA_ERROR;
     }
-
-    InitializeCriticalSection(&pThread->lock);
 
     pThread->hThread = CreateThread(NULL, 0, ma_asio_thread__main, pThread, 0, &pThread->threadID);
     if (pThread->hThread == NULL) {
-        DeleteCriticalSection(&pThread->lock);
-        CloseHandle(pThread->hCommandEvent);
-        CloseHandle(pThread->hDoneEvent);
+        CloseHandle(pThread->hReadyEvent);
         memset(pThread, 0, sizeof(*pThread));
         return MA_ERROR;
     }
 
-    WaitForSingleObject(pThread->hDoneEvent, INFINITE);
+    WaitForSingleObject(pThread->hReadyEvent, INFINITE);
+
+    if (pThread->hWnd == NULL) {
+        WaitForSingleObject(pThread->hThread, INFINITE);
+        CloseHandle(pThread->hThread);
+        CloseHandle(pThread->hReadyEvent);
+        memset(pThread, 0, sizeof(*pThread));
+        return MA_ERROR;
+    }
 
     return MA_SUCCESS;
 }
@@ -146,40 +162,31 @@ static void ma_asio_thread_uninit(ma_asio_thread* pThread)
         return;
     }
 
-    pThread->isQuitting = MA_TRUE;
-    SetEvent(pThread->hCommandEvent);
+    SendMessageW(pThread->hWnd, MA_ASIO_WM_QUIT, 0, 0);
     WaitForSingleObject(pThread->hThread, INFINITE);
 
     CloseHandle(pThread->hThread);
-    CloseHandle(pThread->hCommandEvent);
-    CloseHandle(pThread->hDoneEvent);
-    DeleteCriticalSection(&pThread->lock);
+    CloseHandle(pThread->hReadyEvent);
     memset(pThread, 0, sizeof(*pThread));
 }
 
 /* Runs the given function on the driver thread and waits for it to return. */
 static void ma_asio_thread_run(ma_asio_thread* pThread, ma_asio_thread_proc proc, void* pUserData)
 {
-    HANDLE handles[2];
-
     /* Already on the driver thread. This is the case when a driver calls back into the host from one of its own methods. */
     if (GetCurrentThreadId() == pThread->threadID) {
         proc(pUserData);
         return;
     }
 
-    EnterCriticalSection(&pThread->lock);
-    {
-        pThread->proc      = proc;
-        pThread->pUserData = pUserData;
-        SetEvent(pThread->hCommandEvent);
+    /* Returns without having run anything should the thread have died, so a caller can never be left hanging. */
+    SendMessageW(pThread->hWnd, MA_ASIO_WM_RUN, (WPARAM)proc, (LPARAM)pUserData);
+}
 
-        /* Also waiting on the thread itself so that a caller can never be left hanging should the thread die. */
-        handles[0] = pThread->hDoneEvent;
-        handles[1] = pThread->hThread;
-        WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-    }
-    LeaveCriticalSection(&pThread->lock);
+/* Queues the given function for the driver thread and returns immediately. The user data must outlive the thread. */
+static ma_bool32 ma_asio_thread_post(ma_asio_thread* pThread, ma_asio_thread_proc proc, void* pUserData)
+{
+    return PostMessageW(pThread->hWnd, MA_ASIO_WM_RUN, (WPARAM)proc, (LPARAM)pUserData) != 0;
 }
 
 
@@ -193,6 +200,7 @@ typedef struct ma_asio_device_state
     ma_bool32 isOutputReadySupported;
     volatile LONG isStarted;
     volatile LONG isResetRequested;
+    volatile LONG isControlPanelOpen;   /* Set while the driver is inside controlPanel(), which for a modal panel is until the user closes it. */
     ma_uint32 bufferSizeInFrames;
     ma_uint32 channelsCapture;
     ma_uint32 channelsPlayback;
@@ -1110,6 +1118,16 @@ typedef struct ma_asio_job
     ma_device_info* pDeviceInfo;
     long inputLatency;
     long outputLatency;
+    IASIO* pDriver;                         /* The driver a query applies to. */
+    ma_asio_thread_proc queryProc;          /* The query to run once the driver has been loaded. */
+    ma_uint32 channelIndex;
+    char* pName;
+    size_t nameCap;
+    ma_asio_buffer_size_range* pBufferSizeRange;
+    ma_asio_clock_source* pClockSources;
+    ma_uint32 clockSourceCap;
+    ma_uint32 clockSourceCount;
+    ma_uint32 clockSourceIndex;
     ma_result result;
 } ma_asio_job;
 
@@ -1191,7 +1209,19 @@ static ma_result ma_device_get_info__asio(ma_device* pDevice, ma_device_type dev
 /* Stops and releases the driver. */
 static void ma_asio_job__close_driver(void* pUserData)
 {
-    ma_asio_device_state* pState = ((ma_asio_job*)pUserData)->pState;
+    ma_asio_job* pJob = (ma_asio_job*)pUserData;
+    ma_asio_device_state* pState = pJob->pState;
+
+    pJob->result = MA_SUCCESS;
+
+    /*
+    This can run from inside the message loop of a modal control panel, in which case the driver is still
+    executing its controlPanel() method further up the stack and cannot be released yet.
+    */
+    if (pState->isControlPanelOpen) {
+        pJob->result = MA_BUSY;
+        return;
+    }
 
     if (pState->pDriver != NULL) {
         if (InterlockedExchange(&pState->isStarted, 0) == 1) {
@@ -1220,7 +1250,15 @@ static void ma_asio_device_state_uninit(ma_asio_device_state* pState, const ma_a
     job.pState = pState;
 
     if (pState->thread.hThread != NULL) {
-        ma_asio_thread_run(&pState->thread, ma_asio_job__close_driver, &job);
+        /* A driver showing a modal control panel can only be released once the user has closed it. */
+        for (;;) {
+            ma_asio_thread_run(&pState->thread, ma_asio_job__close_driver, &job);
+            if (job.result != MA_BUSY) {
+                break;
+            }
+
+            Sleep(20);
+        }
     }
 
     /* The slot can only be released once the driver is gone, since that is what guarantees no more callbacks. */
@@ -1553,12 +1591,181 @@ static void ma_asio_job__device_stop(void* pUserData)
     pJob->result = MA_SUCCESS;
 }
 
-static void ma_asio_job__show_control_panel(void* pUserData)
+/* Posted to the driver thread rather than run as a job, because a modal control panel does not return until it is closed. */
+static void ma_asio_thread_proc__show_control_panel(void* pUserData)
+{
+    ma_asio_device_state* pState = (ma_asio_device_state*)pUserData;
+
+    /* The device may have been closed in the meantime, and a panel which is already open is not opened twice. */
+    if (pState->pDriver == NULL || pState->isControlPanelOpen) {
+        return;
+    }
+
+    InterlockedExchange(&pState->isControlPanelOpen, 1);
+    {
+        /* Not every driver has a control panel. */
+        if (pState->pDriver->controlPanel() != ASE_OK) {
+            ma_log_postf(ma_device_get_log(pState->pDevice), MA_LOG_LEVEL_WARNING, "[ASIO] The driver did not open a control panel.");
+        }
+    }
+    InterlockedExchange(&pState->isControlPanelOpen, 0);
+}
+
+static void ma_asio_job__get_channel_name(void* pUserData)
+{
+    ma_asio_job* pJob = (ma_asio_job*)pUserData;
+    ASIOChannelInfo channelInfo;
+
+    memset(&channelInfo, 0, sizeof(channelInfo));
+    channelInfo.channel = (long)pJob->channelIndex;
+    channelInfo.isInput = (pJob->deviceType == ma_device_type_capture) ? ASIOTrue : ASIOFalse;
+
+    if (pJob->pDriver->getChannelInfo(&channelInfo) != ASE_OK) {
+        pJob->result = MA_INVALID_ARGS;     /* No such channel. */
+        return;
+    }
+
+    channelInfo.name[sizeof(channelInfo.name) - 1] = '\0';
+    ma_asio_string_copy(pJob->pName, pJob->nameCap, channelInfo.name);
+    pJob->result = MA_SUCCESS;
+}
+
+static void ma_asio_job__get_buffer_size_range(void* pUserData)
+{
+    ma_asio_job* pJob = (ma_asio_job*)pUserData;
+    long minSize = 0;
+    long maxSize = 0;
+    long preferredSize = 0;
+    long granularity = 0;
+
+    if (pJob->pDriver->getBufferSize(&minSize, &maxSize, &preferredSize, &granularity) != ASE_OK || preferredSize <= 0) {
+        pJob->result = MA_ERROR;
+        return;
+    }
+
+    pJob->pBufferSizeRange->minSizeInFrames       = (ma_uint32)((minSize > 0) ? minSize : 0);
+    pJob->pBufferSizeRange->maxSizeInFrames       = (ma_uint32)((maxSize > 0) ? maxSize : 0);
+    pJob->pBufferSizeRange->preferredSizeInFrames = (ma_uint32)preferredSize;
+    pJob->pBufferSizeRange->granularity           = (ma_int32)granularity;
+    pJob->result = MA_SUCCESS;
+}
+
+static void ma_asio_job__get_clock_sources(void* pUserData)
+{
+    ma_asio_job* pJob = (ma_asio_job*)pUserData;
+    ASIOClockSource clockSources[MA_ASIO_MAX_CLOCK_SOURCES];
+    long clockSourceCount = MA_ASIO_MAX_CLOCK_SOURCES;
+    long iClockSource;
+
+    memset(clockSources, 0, sizeof(clockSources));
+
+    if (pJob->pDriver->getClockSources(clockSources, &clockSourceCount) != ASE_OK) {
+        pJob->result = MA_ERROR;
+        return;
+    }
+
+    if (clockSourceCount < 0) {
+        clockSourceCount = 0;
+    }
+    if (clockSourceCount > MA_ASIO_MAX_CLOCK_SOURCES) {
+        clockSourceCount = MA_ASIO_MAX_CLOCK_SOURCES;
+    }
+
+    for (iClockSource = 0; iClockSource < clockSourceCount && (ma_uint32)iClockSource < pJob->clockSourceCap; iClockSource += 1) {
+        ma_asio_clock_source* pClockSource = &pJob->pClockSources[iClockSource];
+
+        clockSources[iClockSource].name[sizeof(clockSources[iClockSource].name) - 1] = '\0';
+
+        pClockSource->index     = (ma_uint32)clockSources[iClockSource].index;
+        pClockSource->isCurrent = (clockSources[iClockSource].isCurrentSource != ASIOFalse) ? MA_TRUE : MA_FALSE;
+        ma_asio_string_copy(pClockSource->name, sizeof(pClockSource->name), clockSources[iClockSource].name);
+    }
+
+    pJob->clockSourceCount = (ma_uint32)clockSourceCount;
+    pJob->result = MA_SUCCESS;
+}
+
+static void ma_asio_job__set_clock_source(void* pUserData)
 {
     ma_asio_job* pJob = (ma_asio_job*)pUserData;
 
-    /* Not every driver has a control panel. */
-    pJob->result = (pJob->pState->pDriver->controlPanel() == ASE_OK) ? MA_SUCCESS : MA_NOT_IMPLEMENTED;
+    pJob->result = (pJob->pState->pDriver->setClockSource((long)pJob->clockSourceIndex) == ASE_OK) ? MA_SUCCESS : MA_INVALID_ARGS;
+}
+
+/* Loads the driver, runs the query against it and releases it. */
+static void ma_asio_job__query_temporary_driver(void* pUserData)
+{
+    ma_asio_job* pJob = (ma_asio_job*)pUserData;
+    IASIO* pDriver = NULL;
+    char driverID[256];
+
+    pJob->result = ma_asio_open_driver_by_device_id(pJob->pLog, pJob->pDeviceID, driverID, sizeof(driverID), &pDriver);
+    if (pJob->result == MA_SUCCESS) {
+        pJob->pDriver = pDriver;
+        pJob->result  = MA_ERROR;
+        pJob->queryProc(pJob);
+        pDriver->Release();
+    }
+}
+
+static void ma_asio_job__query_open_driver(void* pUserData)
+{
+    ma_asio_job* pJob = (ma_asio_job*)pUserData;
+
+    if (pJob->pState->pDriver == NULL) {
+        pJob->result = MA_INVALID_OPERATION;
+        return;
+    }
+
+    pJob->pDriver = pJob->pState->pDriver;
+    pJob->queryProc(pJob);
+}
+
+/*
+Runs a query against a driver. The caller fills in the members of the job which the query needs. The driver
+is identified either by an open device, or by a context and a device ID, in which case the driver may or
+may not currently be open.
+*/
+static ma_result ma_asio_run_query(ma_context* pContext, const ma_device_id* pDeviceID, ma_device* pDevice, ma_asio_thread_proc queryProc, ma_asio_job* pJob)
+{
+    ma_asio_thread thread;
+    ma_result result;
+
+    pJob->queryProc = queryProc;
+    pJob->result    = MA_ERROR;
+    pJob->pState    = NULL;
+
+    if (pDevice != NULL) {
+        pJob->pState = ma_asio_find_state_by_device(pDevice);
+        if (pJob->pState == NULL) {
+            return MA_INVALID_OPERATION;
+        }
+    } else {
+        if (pContext == NULL || pDeviceID == NULL) {
+            return MA_INVALID_ARGS;
+        }
+
+        pJob->pState = ma_asio_find_state_by_driver_id(pDeviceID->custom.s);
+    }
+
+    /* A driver which is open is queried in place: it must not be instantiated a second time. */
+    if (pJob->pState != NULL) {
+        ma_asio_thread_run(&pJob->pState->thread, ma_asio_job__query_open_driver, pJob);
+        return pJob->result;
+    }
+
+    pJob->pLog      = ma_context_get_log(pContext);
+    pJob->pDeviceID = pDeviceID;
+
+    result = ma_asio_thread_init(&thread);
+    if (result != MA_SUCCESS) {
+        return result;
+    }
+
+    ma_asio_thread_run(&thread, ma_asio_job__query_temporary_driver, pJob);
+    ma_asio_thread_uninit(&thread);
+
+    return pJob->result;
 }
 
 static void ma_asio_job__get_latency(void* pUserData)
@@ -1673,11 +1880,208 @@ MA_API ma_bool32 ma_asio_is_asio_device(const ma_device* pDevice)
 MA_API ma_result ma_asio_device_show_control_panel(ma_device* pDevice)
 {
 #if defined(MA_HAS_ASIO)
-    ma_asio_job job;
-    return ma_asio_device_run_job(pDevice, ma_asio_job__show_control_panel, &job);
+    ma_asio_device_state* pState = ma_asio_find_state_by_device(pDevice);
 
+    if (pState == NULL) {
+        return MA_INVALID_OPERATION;
+    }
+
+    return ma_asio_thread_post(&pState->thread, ma_asio_thread_proc__show_control_panel, pState) ? MA_SUCCESS : MA_ERROR;
 #else
     (void)pDevice;
+    return MA_INVALID_OPERATION;
+#endif
+}
+
+MA_API ma_bool32 ma_asio_device_is_control_panel_open(ma_device* pDevice)
+{
+#if defined(MA_HAS_ASIO)
+    ma_asio_device_state* pState = ma_asio_find_state_by_device(pDevice);
+
+    if (pState == NULL) {
+        return MA_FALSE;
+    }
+
+    return InterlockedCompareExchange(&pState->isControlPanelOpen, 1, 1) == 1;
+#else
+    (void)pDevice;
+    return MA_FALSE;
+#endif
+}
+
+#if defined(MA_HAS_ASIO)
+static ma_result ma_asio_get_channel_name_ex(ma_context* pContext, const ma_device_id* pDeviceID, ma_device* pDevice, ma_device_type deviceType, ma_uint32 channelIndex, char* pName, size_t nameCap)
+{
+    ma_asio_job job;
+
+    if (deviceType != ma_device_type_playback && deviceType != ma_device_type_capture) {
+        return MA_INVALID_ARGS;
+    }
+
+    memset(&job, 0, sizeof(job));
+    job.deviceType   = deviceType;
+    job.channelIndex = channelIndex;
+    job.pName        = pName;
+    job.nameCap      = nameCap;
+
+    return ma_asio_run_query(pContext, pDeviceID, pDevice, ma_asio_job__get_channel_name, &job);
+}
+
+static ma_result ma_asio_get_buffer_size_range_ex(ma_context* pContext, const ma_device_id* pDeviceID, ma_device* pDevice, ma_asio_buffer_size_range* pRange)
+{
+    ma_asio_job job;
+
+    memset(&job, 0, sizeof(job));
+    job.pBufferSizeRange = pRange;
+
+    return ma_asio_run_query(pContext, pDeviceID, pDevice, ma_asio_job__get_buffer_size_range, &job);
+}
+
+static ma_result ma_asio_get_clock_sources_ex(ma_context* pContext, const ma_device_id* pDeviceID, ma_device* pDevice, ma_asio_clock_source* pClockSources, ma_uint32 clockSourceCap, ma_uint32* pClockSourceCount)
+{
+    ma_asio_job job;
+    ma_result result;
+
+    if (pClockSources == NULL) {
+        clockSourceCap = 0;
+    }
+
+    memset(&job, 0, sizeof(job));
+    job.pClockSources  = pClockSources;
+    job.clockSourceCap = clockSourceCap;
+
+    result = ma_asio_run_query(pContext, pDeviceID, pDevice, ma_asio_job__get_clock_sources, &job);
+    if (result == MA_SUCCESS && pClockSourceCount != NULL) {
+        *pClockSourceCount = job.clockSourceCount;
+    }
+
+    return result;
+}
+#endif
+
+MA_API ma_result ma_asio_get_channel_name(ma_context* pContext, const ma_device_id* pDeviceID, ma_device_type deviceType, ma_uint32 channelIndex, char* pName, size_t nameCap)
+{
+    if (pName == NULL || nameCap == 0) {
+        return MA_INVALID_ARGS;
+    }
+
+    pName[0] = '\0';
+
+#if defined(MA_HAS_ASIO)
+    return ma_asio_get_channel_name_ex(pContext, pDeviceID, NULL, deviceType, channelIndex, pName, nameCap);
+#else
+    (void)pContext; (void)pDeviceID; (void)deviceType; (void)channelIndex;
+    return MA_INVALID_OPERATION;
+#endif
+}
+
+MA_API ma_result ma_asio_device_get_channel_name(ma_device* pDevice, ma_device_type deviceType, ma_uint32 channelIndex, char* pName, size_t nameCap)
+{
+    if (pName == NULL || nameCap == 0) {
+        return MA_INVALID_ARGS;
+    }
+
+    pName[0] = '\0';
+
+    if (pDevice == NULL) {
+        return MA_INVALID_ARGS;
+    }
+
+#if defined(MA_HAS_ASIO)
+    return ma_asio_get_channel_name_ex(NULL, NULL, pDevice, deviceType, channelIndex, pName, nameCap);
+#else
+    (void)deviceType; (void)channelIndex;
+    return MA_INVALID_OPERATION;
+#endif
+}
+
+MA_API ma_result ma_asio_get_buffer_size_range(ma_context* pContext, const ma_device_id* pDeviceID, ma_asio_buffer_size_range* pRange)
+{
+    if (pRange == NULL) {
+        return MA_INVALID_ARGS;
+    }
+
+    memset(pRange, 0, sizeof(*pRange));
+
+#if defined(MA_HAS_ASIO)
+    return ma_asio_get_buffer_size_range_ex(pContext, pDeviceID, NULL, pRange);
+#else
+    (void)pContext; (void)pDeviceID;
+    return MA_INVALID_OPERATION;
+#endif
+}
+
+MA_API ma_result ma_asio_device_get_buffer_size_range(ma_device* pDevice, ma_asio_buffer_size_range* pRange)
+{
+    if (pRange == NULL) {
+        return MA_INVALID_ARGS;
+    }
+
+    memset(pRange, 0, sizeof(*pRange));
+
+    if (pDevice == NULL) {
+        return MA_INVALID_ARGS;
+    }
+
+#if defined(MA_HAS_ASIO)
+    return ma_asio_get_buffer_size_range_ex(NULL, NULL, pDevice, pRange);
+#else
+    return MA_INVALID_OPERATION;
+#endif
+}
+
+MA_API ma_result ma_asio_get_clock_sources(ma_context* pContext, const ma_device_id* pDeviceID, ma_asio_clock_source* pClockSources, ma_uint32 clockSourceCap, ma_uint32* pClockSourceCount)
+{
+    if (pClockSourceCount != NULL) {
+        *pClockSourceCount = 0;
+    }
+
+#if defined(MA_HAS_ASIO)
+    return ma_asio_get_clock_sources_ex(pContext, pDeviceID, NULL, pClockSources, clockSourceCap, pClockSourceCount);
+#else
+    (void)pContext; (void)pDeviceID; (void)pClockSources; (void)clockSourceCap;
+    return MA_INVALID_OPERATION;
+#endif
+}
+
+MA_API ma_result ma_asio_device_get_clock_sources(ma_device* pDevice, ma_asio_clock_source* pClockSources, ma_uint32 clockSourceCap, ma_uint32* pClockSourceCount)
+{
+    if (pClockSourceCount != NULL) {
+        *pClockSourceCount = 0;
+    }
+
+    if (pDevice == NULL) {
+        return MA_INVALID_ARGS;
+    }
+
+#if defined(MA_HAS_ASIO)
+    return ma_asio_get_clock_sources_ex(NULL, NULL, pDevice, pClockSources, clockSourceCap, pClockSourceCount);
+#else
+    (void)pClockSources; (void)clockSourceCap;
+    return MA_INVALID_OPERATION;
+#endif
+}
+
+MA_API ma_result ma_asio_device_set_clock_source(ma_device* pDevice, ma_uint32 clockSourceIndex)
+{
+#if defined(MA_HAS_ASIO)
+    ma_asio_job job;
+    ma_asio_device_state* pState = ma_asio_find_state_by_device(pDevice);
+
+    if (pState == NULL) {
+        return MA_INVALID_OPERATION;
+    }
+
+    memset(&job, 0, sizeof(job));
+    job.pState           = pState;
+    job.clockSourceIndex = clockSourceIndex;
+    job.result           = MA_ERROR;
+
+    ma_asio_thread_run(&pState->thread, ma_asio_job__set_clock_source, &job);
+
+    return job.result;
+#else
+    (void)pDevice; (void)clockSourceIndex;
     return MA_INVALID_OPERATION;
 #endif
 }

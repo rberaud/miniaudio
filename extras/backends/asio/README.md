@@ -81,9 +81,31 @@ channels, meters every input and can play a tone on a chosen output.
 | Default device | ASIO has no default driver. With no device ID, the first driver which actually opens is used, which skips drivers whose hardware is unplugged. |
 | Settings changed by the user | When the user changes the rate or buffer size in the driver's panel, `ma_asio_device_is_reset_requested()` becomes true. Uninitialize and reinitialize the device to apply. |
 
-Extra functions specific to ASIO are declared in `miniaudio_asio.h`: opening the driver's control panel,
-reading the latency reported by the driver, and detecting a reset request. Do not call them from inside the
-data callback.
+### Driver settings
+
+miniaudio's own API has no notion of the things below, so they are extra functions declared in
+`miniaudio_asio.h`. They exist on every platform: where ASIO is not available they return
+`MA_INVALID_OPERATION`, so code using them stays portable. Do not call them from inside the data callback.
+
+| Function | What it gives |
+| --- | --- |
+| `ma_asio_get_channel_name()` | The driver's name for an input or output, such as "Analogue 1". |
+| `ma_asio_get_buffer_size_range()` | The smallest, largest and currently selected buffer size, and which sizes in between are valid. |
+| `ma_asio_get_clock_sources()` | The clock sources of the interface (internal, S/PDIF, word clock...) and which one is selected. |
+| `ma_asio_device_set_clock_source()` | Selects a clock source. |
+| `ma_asio_device_get_latency()` | The input and output latency reported by the driver. |
+| `ma_asio_device_show_control_panel()` | Opens the manufacturer's settings window. See below. |
+| `ma_asio_device_is_reset_requested()` | Whether the driver wants to be reopened after a settings change. |
+
+The three `ma_asio_get_*()` queries take a context and a device ID, and work on any enumerated driver
+whether it is open or not. Each also has a `ma_asio_device_get_*()` form taking an open device.
+
+**The control panel.** `ma_asio_device_show_control_panel()` asks the driver to open the settings window
+supplied by its manufacturer. It never blocks: it returns at once and the window opens shortly after, even
+with drivers whose panel is a modal dialog. Audio keeps running meanwhile. This is the only manufacturer
+window ASIO gives access to. Depending on the manufacturer it is their complete mixer application or a small
+dialog with the buffer size; a separate application such as a mixer or routing program which the driver does
+not open itself is outside of ASIO, and has to be launched by the application like any other program.
 
 ### Limitations
 
@@ -107,7 +129,8 @@ into the backend and checks, sample by sample, that audio reaches the right chan
 every supported sample type, in playback, capture and duplex, up to 30 channels, including duplex with a
 different number of inputs and outputs (4 in / 6 out for example). It also covers channel
 count, sample rate and buffer size negotiation, several devices at once, unplugged drivers, error paths,
-and the threading rule described below.
+the driver settings functions, a control panel which stays open (modal), and the threading rule described
+below.
 
 To check against real hardware, build with `-DMINIAUDIO_BUILD_EXAMPLES=ON` and run `miniaudio_asio_example`.
 
@@ -121,7 +144,9 @@ is adopting for external backends (`extras/backends/<name>/miniaudio_<name>.*`).
 **One thread per driver.** ASIO drivers are single-threaded COM objects. They can only be created from a
 thread in a single-threaded apartment, and `ma_context_init()` puts the calling thread in the multithreaded
 one, from which creating an ASIO driver fails. Each open driver therefore gets a dedicated thread which
-creates it, makes every control call to it, and pumps window messages for it. See "Driver Thread" in
+creates it, makes every control call to it, and pumps window messages for it. Work is handed to that thread
+as window messages, which is what keeps everything responsive while a modal control panel is open. See
+"Driver Thread" in
 `miniaudio_asio.cpp`.
 
 **Callback slots.** ASIO callbacks carry no user data, so a callback cannot tell which device it is for.

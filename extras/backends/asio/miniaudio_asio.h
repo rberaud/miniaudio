@@ -79,8 +79,26 @@ MA_API ma_bool32 ma_asio_is_enabled(void);
 /* Returns MA_TRUE if the device was initialized by the ASIO backend. */
 MA_API ma_bool32 ma_asio_is_asio_device(const ma_device* pDevice);
 
-/* Opens the driver's own control panel. Returns MA_INVALID_OPERATION if the device is not an ASIO device. */
+/*
+Asks the driver to open its own control panel, which is the settings window supplied by the manufacturer of
+the audio interface. This is the only window ASIO gives a host access to. What it contains is up to the
+manufacturer: for some it is their complete mixer and routing application, for others a small dialog with
+the buffer size and sample rate, their full application being a separate program ASIO knows nothing about.
+
+This function does not block. It returns as soon as the request has been queued, and the panel opens
+shortly after. The device keeps running while the panel is open, and can be stopped, started and queried
+as usual. Uninitializing the device while a modal panel is open waits for the user to close the panel.
+
+Returns MA_INVALID_OPERATION if the device is not an ASIO device. A driver without a control panel is not
+an error: nothing opens, and a warning is posted to the log.
+*/
 MA_API ma_result ma_asio_device_show_control_panel(ma_device* pDevice);
+
+/*
+Returns MA_TRUE while the driver is displaying a modal control panel. Drivers whose panel is not modal, or
+is a separate program, return to MA_FALSE as soon as the panel has been launched.
+*/
+MA_API ma_bool32 ma_asio_device_is_control_panel_open(ma_device* pDevice);
 
 /* Retrieves the latencies reported by the driver, in frames. Either output can be NULL. */
 MA_API ma_result ma_asio_device_get_latency(ma_device* pDevice, ma_uint32* pInputLatencyInFrames, ma_uint32* pOutputLatencyInFrames);
@@ -91,6 +109,78 @@ or the buffer size from the driver's control panel, or when the hardware is reco
 its current settings until it is uninitialized and initialized again, which is the application's decision.
 */
 MA_API ma_bool32 ma_asio_device_is_reset_requested(ma_device* pDevice);
+
+
+/*
+Driver settings.
+
+Everything below reads from, or writes to, the driver itself. Each query comes in two forms:
+
+  - ma_asio_device_*(pDevice, ...) for a device which is open.
+  - ma_asio_*(pContext, pDeviceID, ...) for any driver returned by device enumeration, open or not. When
+    the driver is not open, it is loaded for the duration of the call, which fails if its hardware is not
+    connected and can take a moment.
+
+Do not call these from the data callback. When ASIO is disabled they return MA_INVALID_OPERATION.
+*/
+
+/* The size of the buffer needed to receive a channel or clock source name, including the null terminator. */
+#define MA_ASIO_NAME_CAP 32
+
+/* The maximum number of clock sources reported for one driver. */
+#define MA_ASIO_MAX_CLOCK_SOURCES 32
+
+/*
+The buffer sizes a driver accepts, in frames. This is what `periodSizeInFrames` in the device config is
+matched against.
+
+`granularity` says which sizes between the minimum and the maximum are valid:
+  - greater than 0: every size reachable from the minimum in steps of that many frames;
+  - -1: powers of two only;
+  - 0: no choice, the three sizes are the same.
+*/
+typedef struct ma_asio_buffer_size_range
+{
+    ma_uint32 minSizeInFrames;
+    ma_uint32 maxSizeInFrames;
+    ma_uint32 preferredSizeInFrames;    /* The size currently selected in the driver's control panel. */
+    ma_int32 granularity;
+} ma_asio_buffer_size_range;
+
+/* A source the driver can synchronize its sample clock to, such as its internal clock, S/PDIF or word clock. */
+typedef struct ma_asio_clock_source
+{
+    ma_uint32 index;                /* What to pass to ma_asio_device_set_clock_source(). */
+    char name[MA_ASIO_NAME_CAP];
+    ma_bool32 isCurrent;
+} ma_asio_clock_source;
+
+/*
+Retrieves the name the driver gives to a channel, such as "Analogue 1" or "S/PDIF L". `deviceType` is
+ma_device_type_capture for an input and ma_device_type_playback for an output. `channelIndex` is the
+0 based index of the channel on the interface, whether or not the device opened it. Returns MA_INVALID_ARGS
+when there is no such channel. A buffer of MA_ASIO_NAME_CAP characters is always large enough.
+*/
+MA_API ma_result ma_asio_get_channel_name(ma_context* pContext, const ma_device_id* pDeviceID, ma_device_type deviceType, ma_uint32 channelIndex, char* pName, size_t nameCap);
+MA_API ma_result ma_asio_device_get_channel_name(ma_device* pDevice, ma_device_type deviceType, ma_uint32 channelIndex, char* pName, size_t nameCap);
+
+/* Retrieves the buffer sizes the driver accepts. */
+MA_API ma_result ma_asio_get_buffer_size_range(ma_context* pContext, const ma_device_id* pDeviceID, ma_asio_buffer_size_range* pRange);
+MA_API ma_result ma_asio_device_get_buffer_size_range(ma_device* pDevice, ma_asio_buffer_size_range* pRange);
+
+/*
+Retrieves the clock sources of the driver. Up to `clockSourceCap` entries are written to `pClockSources`,
+and `pClockSourceCount` receives how many the driver has, which can be more. Pass NULL and 0 to only get
+the count. Many simple interfaces have a single source, or report none at all.
+*/
+MA_API ma_result ma_asio_get_clock_sources(ma_context* pContext, const ma_device_id* pDeviceID, ma_asio_clock_source* pClockSources, ma_uint32 clockSourceCap, ma_uint32* pClockSourceCount);
+MA_API ma_result ma_asio_device_get_clock_sources(ma_device* pDevice, ma_asio_clock_source* pClockSources, ma_uint32 clockSourceCap, ma_uint32* pClockSourceCount);
+
+/*
+Selects the clock source of an open device. Returns MA_INVALID_ARGS when the driver rejects the index. The
+driver may respond with a reset request, see ma_asio_device_is_reset_requested().
+*/
+MA_API ma_result ma_asio_device_set_clock_source(ma_device* pDevice, ma_uint32 clockSourceIndex);
 
 
 /*

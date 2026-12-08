@@ -133,6 +133,11 @@ struct FakeDriverSpec
     bool supportsOutputReady;
     long inputLatency;
     long outputLatency;
+    std::vector<std::string> clockSourceNames;
+    long currentClockSource;
+    bool hasControlPanel;
+    bool isControlPanelModal;               /* Like many real drivers: controlPanel() only returns once the panel is closed. */
+    volatile LONG closeControlPanel;        /* Stands for the user closing a modal panel. */
 
     /* Observations. */
     FakeDriver* pLiveInstance;
@@ -142,15 +147,17 @@ struct FakeDriverSpec
     int stopCount;
     int outputReadyCount;
     int setSampleRateCount;
-    int controlPanelCount;
+    volatile int controlPanelCount;
+    int setClockSourceCount;
     bool wasCreatedInSingleThreadedApartment;
     DWORD driverThreadID;
 
     FakeDriverSpec(const char* pID, const char* pName)
         : id(pID), name(pName), inputChannels(8), outputChannels(8), sampleType(ASIOSTInt32LSB), lastInputChannelSampleType(-1),
           sampleRate(48000), minSize(64), maxSize(1024), preferredSize(256), granularity(32), initSucceeds(true), supportsOutputReady(true),
-          inputLatency(111), outputLatency(222), pLiveInstance(NULL), createCount(0), destroyCount(0), startCount(0), stopCount(0),
-          outputReadyCount(0), setSampleRateCount(0), controlPanelCount(0), wasCreatedInSingleThreadedApartment(false), driverThreadID(0)
+          inputLatency(111), outputLatency(222), currentClockSource(0), hasControlPanel(true), isControlPanelModal(false), closeControlPanel(0),
+          pLiveInstance(NULL), createCount(0), destroyCount(0), startCount(0), stopCount(0),
+          outputReadyCount(0), setSampleRateCount(0), controlPanelCount(0), setClockSourceCount(0), wasCreatedInSingleThreadedApartment(false), driverThreadID(0)
     {
         supportedSampleRates.push_back(44100);
         supportedSampleRates.push_back(48000);
@@ -306,14 +313,31 @@ public:
 
     virtual ASIOError getClockSources(ASIOClockSource* pClocks, long* pSourceCount)
     {
-        (void)pClocks;
-        *pSourceCount = 0;
+        checkThread();
+        long cap = *pSourceCount;
+        long count = (long)m_pSpec->clockSourceNames.size();
+
+        for (long i = 0; i < count && i < cap; i += 1) {
+            pClocks[i].index             = i;
+            pClocks[i].associatedChannel = -1;
+            pClocks[i].associatedGroup   = -1;
+            pClocks[i].isCurrentSource   = (i == m_pSpec->currentClockSource) ? ASIOTrue : ASIOFalse;
+            ma_strcpy_s(pClocks[i].name, sizeof(pClocks[i].name), m_pSpec->clockSourceNames[(size_t)i].c_str());
+        }
+
+        *pSourceCount = count;
         return ASE_OK;
     }
 
     virtual ASIOError setClockSource(long reference)
     {
-        (void)reference;
+        checkThread();
+        if (reference < 0 || reference >= (long)m_pSpec->clockSourceNames.size()) {
+            return ASE_InvalidParameter;
+        }
+
+        m_pSpec->currentClockSource = reference;
+        m_pSpec->setClockSourceCount += 1;
         return ASE_OK;
     }
 
@@ -335,7 +359,7 @@ public:
         pInfo->isActive     = ASIOFalse;
         pInfo->channelGroup = 0;
         pInfo->type         = getSampleType(pInfo->isInput != ASIOFalse, pInfo->channel);
-        ma_strcpy_s(pInfo->name, sizeof(pInfo->name), "Channel");
+        snprintf(pInfo->name, sizeof(pInfo->name), "%s %ld", pInfo->isInput ? "In" : "Out", pInfo->channel + 1);
         return ASE_OK;
     }
 
@@ -377,7 +401,24 @@ public:
     virtual ASIOError controlPanel()
     {
         checkThread();
-        m_pSpec->controlPanelCount += 1;
+        m_pSpec->controlPanelCount = m_pSpec->controlPanelCount + 1;
+
+        if (!m_pSpec->hasControlPanel) {
+            return ASE_NotPresent;
+        }
+
+        /* A modal dialog: the call does not return, but window messages keep being dispatched. */
+        if (m_pSpec->isControlPanelModal) {
+            while (InterlockedCompareExchange(&m_pSpec->closeControlPanel, 0, 1) == 0) {
+                MSG msg;
+                MsgWaitForMultipleObjects(0, NULL, FALSE, 5, QS_ALLINPUT);
+                while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+
         return ASE_OK;
     }
 
@@ -1405,8 +1446,6 @@ static void test_start_stop_and_driver_messages()
         CHECK_RESULT(ma_asio_device_get_latency(&device, &inputLatency, &outputLatency), MA_SUCCESS);
         CHECK(inputLatency == 111 && outputLatency == 222);
 
-        CHECK_RESULT(ma_asio_device_show_control_panel(&device), MA_SUCCESS);
-        CHECK(pSpec->controlPanelCount == 1);
 
         /* The host side of the ASIO message protocol. */
         CHECK(pDriver->sendMessage(kAsioEngineVersion, 0) == 2);
@@ -1429,6 +1468,237 @@ static void test_start_stop_and_driver_messages()
     CHECK_RESULT(ma_asio_device_show_control_panel(&device), MA_INVALID_OPERATION);
     CHECK_RESULT(ma_asio_device_get_latency(&device, &inputLatency, &outputLatency), MA_INVALID_OPERATION);
     CHECK(ma_asio_device_is_reset_requested(&device) == MA_FALSE);
+
+    ma_context_uninit(&context);
+}
+
+/* Waits for something which happens on another thread. */
+static bool wait_for_count(const volatile int* pCount, int expected)
+{
+    for (int i = 0; i < 300; i += 1) {
+        if (*pCount == expected) {
+            return true;
+        }
+        Sleep(10);
+    }
+
+    return false;
+}
+
+static bool wait_for_control_panel(ma_device* pDevice, ma_bool32 isOpen)
+{
+    for (int i = 0; i < 300; i += 1) {
+        if (ma_asio_device_is_control_panel_open(pDevice) == isOpen) {
+            return true;
+        }
+        Sleep(10);
+    }
+
+    return false;
+}
+
+static void test_driver_settings()
+{
+    ma_context context;
+    ma_device device;
+    CallbackState state;
+    ma_device_id id = make_device_id("{A}");
+    ma_device_id idUnknown = make_device_id("{Z}");
+    char name[MA_ASIO_NAME_CAP];
+    ma_asio_buffer_size_range range;
+    ma_asio_clock_source clockSources[4];
+    ma_uint32 clockSourceCount;
+
+    printf("Driver settings\n");
+
+    clear_specs();
+    FakeDriverSpec* pSpec = add_spec("{A}", "Fake Interface A");
+    pSpec->inputChannels  = 4;
+    pSpec->outputChannels = 6;
+    pSpec->clockSourceNames.push_back("Internal");
+    pSpec->clockSourceNames.push_back("S/PDIF");
+
+    CHECK_RESULT(init_context(&context), MA_SUCCESS);
+
+    /* Before any device is open, the driver is loaded for the duration of each query and released again. */
+    CHECK_RESULT(ma_asio_get_channel_name(&context, &id, ma_device_type_capture, 3, name, sizeof(name)), MA_SUCCESS);
+    CHECK(strcmp(name, "In 4") == 0);
+    CHECK_RESULT(ma_asio_get_channel_name(&context, &id, ma_device_type_playback, 5, name, sizeof(name)), MA_SUCCESS);
+    CHECK(strcmp(name, "Out 6") == 0);
+    CHECK_RESULT(ma_asio_get_channel_name(&context, &id, ma_device_type_playback, 6, name, sizeof(name)), MA_INVALID_ARGS);   /* No such channel. */
+    CHECK(name[0] == '\0');
+    CHECK_RESULT(ma_asio_get_channel_name(&context, &id, ma_device_type_duplex, 0, name, sizeof(name)), MA_INVALID_ARGS);     /* Input or output, not both. */
+    CHECK_RESULT(ma_asio_get_channel_name(&context, &id, ma_device_type_capture, 0, NULL, 0), MA_INVALID_ARGS);
+    CHECK(ma_asio_get_channel_name(&context, &idUnknown, ma_device_type_capture, 0, name, sizeof(name)) != MA_SUCCESS);
+
+    /* A name which does not fit is truncated, not overrun. */
+    {
+        char shortName[3];
+        CHECK_RESULT(ma_asio_get_channel_name(&context, &id, ma_device_type_capture, 0, shortName, sizeof(shortName)), MA_SUCCESS);
+        CHECK(strcmp(shortName, "In") == 0);
+    }
+
+    CHECK_RESULT(ma_asio_get_buffer_size_range(&context, &id, &range), MA_SUCCESS);
+    CHECK(range.minSizeInFrames == 64 && range.maxSizeInFrames == 1024 && range.preferredSizeInFrames == 256 && range.granularity == 32);
+    CHECK_RESULT(ma_asio_get_buffer_size_range(&context, &id, NULL), MA_INVALID_ARGS);
+
+    clockSourceCount = 99;
+    CHECK_RESULT(ma_asio_get_clock_sources(&context, &id, clockSources, 4, &clockSourceCount), MA_SUCCESS);
+    CHECK(clockSourceCount == 2);
+    CHECK(clockSources[0].index == 0 && strcmp(clockSources[0].name, "Internal") == 0 && clockSources[0].isCurrent == MA_TRUE);
+    CHECK(clockSources[1].index == 1 && strcmp(clockSources[1].name, "S/PDIF")   == 0 && clockSources[1].isCurrent == MA_FALSE);
+
+    /* Asking for the count only, and with room for fewer sources than there are. */
+    clockSourceCount = 99;
+    CHECK_RESULT(ma_asio_get_clock_sources(&context, &id, NULL, 0, &clockSourceCount), MA_SUCCESS);
+    CHECK(clockSourceCount == 2);
+    memset(clockSources, 0, sizeof(clockSources));
+    CHECK_RESULT(ma_asio_get_clock_sources(&context, &id, clockSources, 1, &clockSourceCount), MA_SUCCESS);
+    CHECK(clockSourceCount == 2 && clockSources[0].name[0] == 'I' && clockSources[1].name[0] == '\0');
+
+    CHECK(pSpec->createCount > 0 && pSpec->destroyCount == pSpec->createCount);
+
+    /* With the device open, the same questions are answered by the driver instance which is already there. */
+    ma_device_config config = make_device_config(ma_device_type_playback, 2, &state);
+    config.playback.pDeviceID = &id;
+    CHECK_RESULT(ma_device_init(&context, &config, &device), MA_SUCCESS);
+
+    int createCountOnceOpen = pSpec->createCount;
+
+    CHECK_RESULT(ma_asio_device_get_channel_name(&device, ma_device_type_playback, 5, name, sizeof(name)), MA_SUCCESS);    /* Beyond the 2 channels the device opened. */
+    CHECK(strcmp(name, "Out 6") == 0);
+    CHECK_RESULT(ma_asio_device_get_channel_name(&device, ma_device_type_capture, 0, name, sizeof(name)), MA_SUCCESS);     /* An input, on a playback device. */
+    CHECK(strcmp(name, "In 1") == 0);
+    CHECK_RESULT(ma_asio_get_channel_name(&context, &id, ma_device_type_capture, 1, name, sizeof(name)), MA_SUCCESS);
+    CHECK(strcmp(name, "In 2") == 0);
+
+    CHECK_RESULT(ma_asio_device_get_buffer_size_range(&device, &range), MA_SUCCESS);
+    CHECK(range.minSizeInFrames == 64 && range.maxSizeInFrames == 1024 && range.preferredSizeInFrames == 256 && range.granularity == 32);
+    CHECK_RESULT(ma_asio_get_buffer_size_range(&context, &id, &range), MA_SUCCESS);
+
+    /* Selecting a clock source is visible the next time they are listed. */
+    CHECK_RESULT(ma_asio_device_set_clock_source(&device, 1), MA_SUCCESS);
+    CHECK(pSpec->setClockSourceCount == 1 && pSpec->currentClockSource == 1);
+    CHECK_RESULT(ma_asio_device_get_clock_sources(&device, clockSources, 4, &clockSourceCount), MA_SUCCESS);
+    CHECK(clockSourceCount == 2 && clockSources[0].isCurrent == MA_FALSE && clockSources[1].isCurrent == MA_TRUE);
+    CHECK_RESULT(ma_asio_device_set_clock_source(&device, 7), MA_INVALID_ARGS);
+    CHECK(pSpec->currentClockSource == 1);
+
+    CHECK(pSpec->createCount == createCountOnceOpen);   /* Never instantiated a second time. */
+
+    ma_device_uninit(&device);
+
+    /* A driver which reports no clock source at all. */
+    pSpec->clockSourceNames.clear();
+    clockSourceCount = 99;
+    CHECK_RESULT(ma_asio_get_clock_sources(&context, &id, clockSources, 4, &clockSourceCount), MA_SUCCESS);
+    CHECK(clockSourceCount == 0);
+
+    /* The device flavours are safe on a device which is not an ASIO device. */
+    CHECK_RESULT(ma_asio_device_get_channel_name(&device, ma_device_type_playback, 0, name, sizeof(name)), MA_INVALID_OPERATION);
+    CHECK_RESULT(ma_asio_device_get_buffer_size_range(&device, &range), MA_INVALID_OPERATION);
+    CHECK_RESULT(ma_asio_device_get_clock_sources(&device, clockSources, 4, &clockSourceCount), MA_INVALID_OPERATION);
+    CHECK_RESULT(ma_asio_device_set_clock_source(&device, 0), MA_INVALID_OPERATION);
+    CHECK_RESULT(ma_asio_device_get_buffer_size_range(NULL, &range), MA_INVALID_ARGS);
+    CHECK_RESULT(ma_asio_get_buffer_size_range(&context, NULL, &range), MA_INVALID_ARGS);
+
+    ma_context_uninit(&context);
+}
+
+static DWORD WINAPI close_control_panel_after_a_while(LPVOID pParam)
+{
+    FakeDriverSpec* pSpec = (FakeDriverSpec*)pParam;
+
+    Sleep(300);
+    InterlockedExchange(&pSpec->closeControlPanel, 1);
+
+    return 0;
+}
+
+static void test_control_panel()
+{
+    ma_context context;
+    ma_device device;
+    CallbackState state;
+    ma_device_id id = make_device_id("{A}");
+    ma_uint32 inputLatency;
+    ma_uint32 outputLatency;
+
+    printf("Control panel\n");
+
+    clear_specs();
+    FakeDriverSpec* pSpec = add_spec("{A}", "Fake Interface A");
+
+    CHECK_RESULT(init_context(&context), MA_SUCCESS);
+
+    ma_device_config config = make_device_config(ma_device_type_playback, 2, &state);
+    config.playback.pDeviceID = &id;
+    CHECK_RESULT(ma_device_init(&context, &config, &device), MA_SUCCESS);
+
+    FakeDriver* pDriver = pSpec->pLiveInstance;
+    CHECK(pDriver != NULL);
+
+    /* A panel which is its own window or program: the driver returns straight away. */
+    CHECK(ma_asio_device_is_control_panel_open(&device) == MA_FALSE);
+    CHECK_RESULT(ma_asio_device_show_control_panel(&device), MA_SUCCESS);
+    CHECK(wait_for_count(&pSpec->controlPanelCount, 1));
+    CHECK(wait_for_control_panel(&device, MA_FALSE));
+
+    /* A driver without a panel is asked, and nothing else happens. */
+    pSpec->hasControlPanel = false;
+    CHECK_RESULT(ma_asio_device_show_control_panel(&device), MA_SUCCESS);
+    CHECK(wait_for_count(&pSpec->controlPanelCount, 2));
+    CHECK(wait_for_control_panel(&device, MA_FALSE));
+    pSpec->hasControlPanel = true;
+
+    /* A modal panel: the driver does not return until the user closes it. The application must not be held up. */
+    pSpec->isControlPanelModal = true;
+    {
+        DWORD timeBefore = GetTickCount();
+        CHECK_RESULT(ma_asio_device_show_control_panel(&device), MA_SUCCESS);
+        CHECK(GetTickCount() - timeBefore < 200);
+    }
+    CHECK(wait_for_control_panel(&device, MA_TRUE));
+    CHECK(pSpec->controlPanelCount == 3);
+
+    /* Asking again while it is open does not open a second one. */
+    CHECK_RESULT(ma_asio_device_show_control_panel(&device), MA_SUCCESS);
+    CHECK_RESULT(ma_asio_device_get_latency(&device, &inputLatency, &outputLatency), MA_SUCCESS);   /* Also proves the request above was processed. */
+    Sleep(50);
+    CHECK(pSpec->controlPanelCount == 3);
+
+    /* Everything else keeps working with the panel open. */
+    CHECK(inputLatency == 111 && outputLatency == 222);
+    CHECK_RESULT(ma_device_start(&device), MA_SUCCESS);
+    if (pDriver != NULL) {
+        pDriver->pump(4);
+    }
+    CHECK(state.callbackCount > 0);
+    CHECK_RESULT(ma_device_stop(&device), MA_SUCCESS);
+    {
+        char name[MA_ASIO_NAME_CAP];
+        CHECK_RESULT(ma_asio_device_get_channel_name(&device, ma_device_type_playback, 0, name, sizeof(name)), MA_SUCCESS);
+    }
+    CHECK(ma_asio_device_is_control_panel_open(&device) == MA_TRUE);
+
+    /* Closing the device with the panel still open waits for the user to close the panel, then releases the driver cleanly. */
+    {
+        HANDLE hThread = CreateThread(NULL, 0, close_control_panel_after_a_while, pSpec, 0, NULL);
+        DWORD timeBefore = GetTickCount();
+
+        ma_device_uninit(&device);
+
+        CHECK(GetTickCount() - timeBefore >= 200);
+        CHECK(pSpec->destroyCount == pSpec->createCount);
+
+        if (hThread != NULL) {
+            WaitForSingleObject(hThread, INFINITE);
+            CloseHandle(hThread);
+        }
+    }
+
+    CHECK(ma_asio_device_is_control_panel_open(&device) == MA_FALSE);
+    CHECK_RESULT(ma_asio_device_show_control_panel(&device), MA_INVALID_OPERATION);
 
     ma_context_uninit(&context);
 }
@@ -1492,6 +1762,8 @@ int main(int argc, char** argv)
     test_default_device();
     test_unsupported_sample_types();
     test_start_stop_and_driver_messages();
+    test_driver_settings();
+    test_control_panel();
     test_fallback_to_another_backend();
 
     clear_specs();
@@ -1514,6 +1786,19 @@ int main(int argc, char** argv)
     if (ma_asio_is_enabled() != MA_FALSE || ma_asio_context_init(NULL, NULL, NULL) != MA_NO_BACKEND) {
         printf("The disabled ASIO backend does not report itself as disabled.\n");
         return 1;
+    }
+
+    {
+        ma_asio_buffer_size_range range;
+        char name[MA_ASIO_NAME_CAP];
+        ma_uint32 clockSourceCount = 99;
+
+        if (ma_asio_get_buffer_size_range(NULL, NULL, &range) != MA_INVALID_OPERATION ||
+            ma_asio_get_channel_name(NULL, NULL, ma_device_type_playback, 0, name, sizeof(name)) != MA_INVALID_OPERATION ||
+            ma_asio_get_clock_sources(NULL, NULL, NULL, 0, &clockSourceCount) != MA_INVALID_OPERATION || clockSourceCount != 0) {
+            printf("The disabled ASIO backend does not report its driver settings as unavailable.\n");
+            return 1;
+        }
     }
 
     printf("ASIO is not enabled in this build. Nothing else to test.\n");
