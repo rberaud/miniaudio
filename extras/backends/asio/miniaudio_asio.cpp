@@ -201,6 +201,24 @@ typedef struct ma_asio_device_state
     volatile LONG isStarted;
     volatile LONG isResetRequested;
     volatile LONG isControlPanelOpen;   /* Set while the driver is inside controlPanel(), which for a modal panel is until the user closes it. */
+    volatile LONG isConfiguring;        /* Set while the driver is being opened and set up. Requests the driver makes in response to our own calls are ignored. */
+    volatile LONG isRestartQueued;
+    ma_bool32 isRestarting;             /* Opening again after a reset request, as opposed to opening for the first time. */
+    ma_bool32 isBufferSizeFromDriver;   /* The user picked a buffer size in the driver's panel after the device was opened. It wins over what the application asked for. */
+    long preferredSizeAtOpen;
+    volatile LONG isRestartDeferred;    /* A restart was asked for while a modal control panel was open. It runs when the panel closes. */
+    volatile LONG isAutomaticRestartDisabled;
+    volatile LONG wantsStarted;         /* What the application asked for, as opposed to isStarted which is what the driver is doing. */
+    volatile LONG dropoutCount;
+    ma_asio_event_proc onEvent;
+    void* pEventUserData;
+
+    /* What the device was opened with, which is what a restart applies again. */
+    ma_device_type deviceType;
+    ma_performance_profile performanceProfile;
+    ma_device_descriptor requestedDescriptorPlayback;
+    ma_device_descriptor requestedDescriptorCapture;
+    ma_device_id requestedDeviceID;     /* The driver which was actually opened, so that a default device stays on the same driver. */
     ma_uint32 bufferSizeInFrames;
     ma_uint32 channelsCapture;
     ma_uint32 channelsPlayback;
@@ -437,11 +455,18 @@ static int ma_asio_acquire_slot(ma_asio_device_state* pState)
 
     ma_spinlock_lock(&g_maAsioLock);
     {
+        /* A device which is being restarted already has one. */
         for (iSlot = 0; iSlot < MA_ASIO_MAX_DEVICES; iSlot += 1) {
+            if (g_maAsioSlots[iSlot] == pState) {
+                iAcquiredSlot = iSlot;
+                break;
+            }
+        }
+
+        for (iSlot = 0; iSlot < MA_ASIO_MAX_DEVICES && iAcquiredSlot < 0; iSlot += 1) {
             if (g_maAsioSlots[iSlot] == NULL) {
                 g_maAsioSlots[iSlot] = pState;
                 iAcquiredSlot = iSlot;
-                break;
             }
         }
     }
@@ -771,9 +796,12 @@ static ma_result ma_asio_open_driver_by_device_id(ma_log* pLog, const ma_device_
     *ppDriver = NULL;
 
     if (pDeviceID != NULL) {
+        /* Checked before writing to the output, which for a device being restarted is the very ID being looked up. */
+        ma_bool32 isInUse = (ma_asio_find_state_by_driver_id(pDeviceID->custom.s) != NULL);
+
         ma_asio_string_copy(pID, idCap, pDeviceID->custom.s);
 
-        if (ma_asio_find_state_by_driver_id(pID) != NULL) {
+        if (isInUse) {
             ma_log_postf(pLog, MA_LOG_LEVEL_ERROR, "[ASIO] Driver %s is already in use by another device. An ASIO driver can only be opened once.", pID);
             return MA_BUSY;
         }
@@ -876,12 +904,72 @@ static void ma_asio_on_buffer_switch(int iSlot, long doubleBufferIndex)
     }
 }
 
+static void ma_asio_thread_proc__restart(void* pUserData);
+
+/*
+Sends one of miniaudio's own device notifications, the way miniaudio does it internally. With a callback
+based backend, miniaudio leaves some of them to the backend.
+*/
+static void ma_asio_post_device_notification(ma_device* pDevice, ma_device_notification_type type)
+{
+    if (pDevice->onNotification != NULL) {
+        ma_device_notification notification;
+        memset(&notification, 0, sizeof(notification));
+        notification.pDevice = pDevice;
+        notification.type    = type;
+        pDevice->onNotification(&notification);
+    }
+
+    /* The older way of being told a device has stopped. */
+    if (type == ma_device_notification_type_stopped && pDevice->onStop != NULL) {
+        pDevice->onStop(pDevice);
+    }
+}
+
+static void ma_asio_fire_event(ma_asio_device_state* pState, ma_asio_event_type type)
+{
+    ma_asio_event_proc onEvent;
+    void* pUserData;
+
+    ma_spinlock_lock(&g_maAsioLock);
+    {
+        onEvent   = pState->onEvent;
+        pUserData = pState->pEventUserData;
+    }
+    ma_spinlock_unlock(&g_maAsioLock);
+
+    if (onEvent != NULL) {
+        onEvent(pState->pDevice, type, pUserData);
+    }
+}
+
+/*
+The driver needs to be closed and opened again for new settings to apply. Nothing can be done about it from
+inside a driver callback, so the work is queued for the driver thread.
+*/
+static void ma_asio_on_reset_requested(ma_asio_device_state* pState)
+{
+    /* Drivers also send this in response to the sample rate we set while opening them. That is not news. */
+    if (pState->isConfiguring) {
+        return;
+    }
+
+    InterlockedExchange(&pState->isResetRequested, 1);
+    ma_asio_fire_event(pState, ma_asio_event_type_reset_requested);
+
+    if (!pState->isAutomaticRestartDisabled && InterlockedExchange(&pState->isRestartQueued, 1) == 0) {
+        if (!ma_asio_thread_post(&pState->thread, ma_asio_thread_proc__restart, pState)) {
+            InterlockedExchange(&pState->isRestartQueued, 0);
+        }
+    }
+}
+
 static void ma_asio_on_sample_rate_did_change(int iSlot)
 {
     ma_asio_device_state* pState = g_maAsioSlots[iSlot];
 
     if (pState != NULL) {
-        InterlockedExchange(&pState->isResetRequested, 1);
+        ma_asio_on_reset_requested(pState);
     }
 }
 
@@ -893,7 +981,7 @@ static long ma_asio_on_message(int iSlot, long selector, long value)
     {
         case kAsioSelectorSupported:
         {
-            if (value == kAsioEngineVersion || value == kAsioResetRequest || value == kAsioResyncRequest || value == kAsioLatenciesChanged) {
+            if (value == kAsioEngineVersion || value == kAsioResetRequest || value == kAsioResyncRequest || value == kAsioLatenciesChanged || value == kAsioOverload) {
                 return 1;
             }
 
@@ -907,17 +995,39 @@ static long ma_asio_on_message(int iSlot, long selector, long value)
 
         case kAsioResetRequest:
         {
-            /* Nothing can be done from inside the callback. The application polls for this and reinitializes the device. */
             if (pState != NULL) {
-                InterlockedExchange(&pState->isResetRequested, 1);
+                ma_asio_on_reset_requested(pState);
             }
 
             return 1;
         }
 
         case kAsioResyncRequest:
+        {
+            if (pState != NULL) {
+                ma_asio_fire_event(pState, ma_asio_event_type_resync);
+            }
+
+            return 1;
+        }
+
         case kAsioLatenciesChanged:
         {
+            if (pState != NULL) {
+                ma_asio_fire_event(pState, ma_asio_event_type_latency_changed);
+            }
+
+            return 1;
+        }
+
+        /* The driver could not get its audio in or out in time. What the listener hears is a click or a gap. */
+        case kAsioOverload:
+        {
+            if (pState != NULL) {
+                InterlockedIncrement(&pState->dropoutCount);
+                ma_asio_fire_event(pState, ma_asio_event_type_dropout);
+            }
+
             return 1;
         }
 
@@ -1128,12 +1238,25 @@ typedef struct ma_asio_job
     ma_uint32 clockSourceCap;
     ma_uint32 clockSourceCount;
     ma_uint32 clockSourceIndex;
+    long futureSelector;
+    void* pFutureParams;
+    ma_uint64 samplePosition;
+    ma_uint64 systemTimeInNanoseconds;
+    ma_int32 driverVersion;
     ma_result result;
 } ma_asio_job;
+
+static ma_result ma_asio_start_driver(ma_asio_device_state* pState, ma_log* pLog);
+static ma_result ma_asio_device_restart_on_driver_thread(ma_asio_device_state* pState);
 
 static void ma_asio_job__get_device_info_from_open_driver(void* pUserData)
 {
     ma_asio_job* pJob = (ma_asio_job*)pUserData;
+
+    if (pJob->pState->pDriver == NULL) {
+        pJob->result = MA_UNAVAILABLE;
+        return;
+    }
 
     pJob->result = ma_asio_get_device_info_from_driver(pJob->pState->pDriver, pJob->pState->driverID, pJob->deviceType, pJob->pDeviceInfo);
 }
@@ -1206,7 +1329,36 @@ static ma_result ma_device_get_info__asio(ma_device* pDevice, ma_device_type dev
     return job.result;
 }
 
-/* Stops and releases the driver. */
+/* Stops and releases the driver, and frees what was allocated for it. The state itself stays usable for opening the driver again. */
+static void ma_asio_close_driver(ma_asio_device_state* pState)
+{
+    const ma_allocation_callbacks* pAllocationCallbacks = &ma_device_get_context(pState->pDevice)->allocationCallbacks;
+
+    if (pState->pDriver != NULL) {
+        if (InterlockedExchange(&pState->isStarted, 0) == 1) {
+            pState->pDriver->stop();
+        }
+
+        if (pState->areBuffersCreated) {
+            pState->pDriver->disposeBuffers();
+            pState->areBuffersCreated = MA_FALSE;
+        }
+
+        pState->pDriver->Release();
+        pState->pDriver = NULL;
+    }
+
+    /* No more callbacks from here on, so these are no longer in use. */
+    ma_free(pState->pBufferInfos, pAllocationCallbacks);
+    ma_free(pState->pIntermediaryBufferCapture, pAllocationCallbacks);
+    ma_free(pState->pIntermediaryBufferPlayback, pAllocationCallbacks);
+    pState->pBufferInfos                = NULL;
+    pState->pIntermediaryBufferCapture  = NULL;
+    pState->pIntermediaryBufferPlayback = NULL;
+    pState->channelsCapture             = 0;
+    pState->channelsPlayback            = 0;
+}
+
 static void ma_asio_job__close_driver(void* pUserData)
 {
     ma_asio_job* pJob = (ma_asio_job*)pUserData;
@@ -1223,19 +1375,7 @@ static void ma_asio_job__close_driver(void* pUserData)
         return;
     }
 
-    if (pState->pDriver != NULL) {
-        if (InterlockedExchange(&pState->isStarted, 0) == 1) {
-            pState->pDriver->stop();
-        }
-
-        if (pState->areBuffersCreated) {
-            pState->pDriver->disposeBuffers();
-            pState->areBuffersCreated = MA_FALSE;
-        }
-
-        pState->pDriver->Release();
-        pState->pDriver = NULL;
-    }
+    ma_asio_close_driver(pState);
 }
 
 static void ma_asio_device_state_uninit(ma_asio_device_state* pState, const ma_allocation_callbacks* pAllocationCallbacks)
@@ -1266,19 +1406,16 @@ static void ma_asio_device_state_uninit(ma_asio_device_state* pState, const ma_a
 
     ma_asio_thread_uninit(&pState->thread);
 
-    ma_free(pState->pBufferInfos, pAllocationCallbacks);
-    ma_free(pState->pIntermediaryBufferCapture, pAllocationCallbacks);
-    ma_free(pState->pIntermediaryBufferPlayback, pAllocationCallbacks);
     ma_free(pState, pAllocationCallbacks);
 }
 
 /* Opens and configures the driver. On failure, cleaning up is left to the caller. */
-static ma_result ma_asio_device_init_on_driver_thread(ma_asio_device_state* pState, ma_device* pDevice, const ma_device_config* pConfig, ma_device_descriptor* pDescriptorPlayback, ma_device_descriptor* pDescriptorCapture)
+static ma_result ma_asio_device_init_on_driver_thread(ma_asio_device_state* pState, ma_device* pDevice, ma_device_descriptor* pDescriptorPlayback, ma_device_descriptor* pDescriptorCapture)
 {
     ma_log* pLog = ma_device_get_log(pDevice);
     const ma_allocation_callbacks* pAllocationCallbacks = &ma_device_get_context(pDevice)->allocationCallbacks;
-    ma_bool32 isCapture  = (pConfig->deviceType == ma_device_type_capture  || pConfig->deviceType == ma_device_type_duplex);
-    ma_bool32 isPlayback = (pConfig->deviceType == ma_device_type_playback || pConfig->deviceType == ma_device_type_duplex);
+    ma_bool32 isCapture  = (pState->deviceType == ma_device_type_capture  || pState->deviceType == ma_device_type_duplex);
+    ma_bool32 isPlayback = (pState->deviceType == ma_device_type_playback || pState->deviceType == ma_device_type_duplex);
     const ma_device_descriptor* pDescriptorPrimary;
     const ma_device_id* pDeviceID;
     ma_result result;
@@ -1303,7 +1440,7 @@ static ma_result ma_asio_device_init_on_driver_thread(ma_asio_device_state* pSta
     pDescriptorPrimary = isPlayback ? pDescriptorPlayback : pDescriptorCapture;
     pDeviceID = pDescriptorPrimary->pDeviceID;
 
-    if (pConfig->deviceType == ma_device_type_duplex) {
+    if (pState->deviceType == ma_device_type_duplex) {
         if (pDescriptorPlayback->pDeviceID != NULL && pDescriptorCapture->pDeviceID != NULL) {
             if (strcmp(pDescriptorPlayback->pDeviceID->custom.s, pDescriptorCapture->pDeviceID->custom.s) != 0) {
                 ma_log_postf(pLog, MA_LOG_LEVEL_ERROR, "[ASIO] A duplex device must use the same driver for capture and playback.");
@@ -1361,6 +1498,16 @@ static ma_result ma_asio_device_init_on_driver_thread(ma_asio_device_state* pSta
 
     /* Sample rate. Use the requested rate if the driver can do it. Otherwise keep the current one and let miniaudio resample. */
     requestedSampleRate = pDescriptorPrimary->sampleRate;
+
+    /*
+    A restart follows a change made on the driver's side, usually by the user in its control panel. Putting
+    the sample rate back to what the application asked for would undo what the user just did, and get
+    another reset request in return. The driver's rate is kept and miniaudio converts.
+    */
+    if (pState->isRestarting) {
+        requestedSampleRate = 0;
+    }
+
     if (requestedSampleRate != 0 && pState->pDriver->canSampleRate((ASIOSampleRate)requestedSampleRate) == ASE_OK) {
         pState->pDriver->getSampleRate(&sampleRate);
         if ((ma_uint32)(sampleRate + 0.5) != requestedSampleRate) {
@@ -1396,8 +1543,18 @@ static ma_result ma_asio_device_init_on_driver_thread(ma_asio_device_state* pSta
 
     requestedBufferSize = 0;
     if (pDescriptorPrimary->periodSizeInFrames != 0 || pDescriptorPrimary->periodSizeInMilliseconds != 0) {
-        requestedBufferSize = ma_calculate_buffer_size_in_frames_from_descriptor(pDescriptorPrimary, (ma_uint32)(sampleRate + 0.5), pConfig->performanceProfile);
+        requestedBufferSize = ma_calculate_buffer_size_in_frames_from_descriptor(pDescriptorPrimary, (ma_uint32)(sampleRate + 0.5), pState->performanceProfile);
     }
+
+    /* Same reasoning for the buffer size: once the user has selected one in the driver's panel, that is the one to use. */
+    if (pState->isRestarting && preferredSize != pState->preferredSizeAtOpen) {
+        pState->isBufferSizeFromDriver = MA_TRUE;
+    }
+    if (pState->isBufferSizeFromDriver) {
+        requestedBufferSize = 0;
+    }
+
+    pState->preferredSizeAtOpen = preferredSize;
 
     pState->bufferSizeInFrames = ma_asio_choose_buffer_size(requestedBufferSize, minSize, maxSize, preferredSize, granularity);
     if (pState->bufferSizeInFrames == 0) {
@@ -1492,7 +1649,9 @@ static void ma_asio_job__device_init(void* pUserData)
 {
     ma_asio_job* pJob = (ma_asio_job*)pUserData;
 
-    pJob->result = ma_asio_device_init_on_driver_thread(pJob->pState, pJob->pDevice, pJob->pConfig, pJob->pDescriptorPlayback, pJob->pDescriptorCapture);
+    InterlockedExchange(&pJob->pState->isConfiguring, 1);
+    pJob->result = ma_asio_device_init_on_driver_thread(pJob->pState, pJob->pDevice, pJob->pDescriptorPlayback, pJob->pDescriptorCapture);
+    InterlockedExchange(&pJob->pState->isConfiguring, 0);
 }
 
 static ma_result ma_device_init__asio(ma_device* pDevice, const ma_device_config* pConfig, ma_device_descriptor* pDescriptorPlayback, ma_device_descriptor* pDescriptorCapture)
@@ -1507,7 +1666,17 @@ static ma_result ma_device_init__asio(ma_device* pDevice, const ma_device_config
         return MA_OUT_OF_MEMORY;
     }
 
-    pState->pDevice = pDevice;
+    pState->pDevice            = pDevice;
+    pState->deviceType         = pConfig->deviceType;
+    pState->performanceProfile = pConfig->performanceProfile;
+
+    /* The request is kept as it was made, which is what a restart of the driver starts from again. */
+    if (pDescriptorPlayback != NULL) {
+        pState->requestedDescriptorPlayback = *pDescriptorPlayback;
+    }
+    if (pDescriptorCapture != NULL) {
+        pState->requestedDescriptorCapture = *pDescriptorCapture;
+    }
 
     result = ma_asio_thread_init(&pState->thread);
     if (result != MA_SUCCESS) {
@@ -1519,7 +1688,6 @@ static ma_result ma_device_init__asio(ma_device* pDevice, const ma_device_config
     memset(&job, 0, sizeof(job));
     job.pState              = pState;
     job.pDevice             = pDevice;
-    job.pConfig             = pConfig;
     job.pDescriptorPlayback = pDescriptorPlayback;
     job.pDescriptorCapture  = pDescriptorCapture;
     job.result              = MA_ERROR;
@@ -1528,9 +1696,15 @@ static ma_result ma_device_init__asio(ma_device* pDevice, const ma_device_config
 
     if (job.result != MA_SUCCESS) {
         ma_asio_device_state_uninit(pState, pAllocationCallbacks);
+        return job.result;
     }
 
-    return job.result;
+    memset(&pState->requestedDeviceID, 0, sizeof(pState->requestedDeviceID));
+    ma_asio_string_copy(pState->requestedDeviceID.custom.s, sizeof(pState->requestedDeviceID.custom.s), pState->driverID);
+    pState->requestedDescriptorPlayback.pDeviceID = &pState->requestedDeviceID;
+    pState->requestedDescriptorCapture.pDeviceID  = &pState->requestedDeviceID;
+
+    return MA_SUCCESS;
 }
 
 static ma_result ma_device_uninit__asio(ma_device* pDevice)
@@ -1546,10 +1720,8 @@ static ma_result ma_device_uninit__asio(ma_device* pDevice)
     return MA_SUCCESS;
 }
 
-static void ma_asio_job__device_start(void* pUserData)
+static ma_result ma_asio_start_driver(ma_asio_device_state* pState, ma_log* pLog)
 {
-    ma_asio_job* pJob = (ma_asio_job*)pUserData;
-    ma_asio_device_state* pState = pJob->pState;
     ma_uint32 iChannel;
     ASIOError error;
 
@@ -1565,12 +1737,44 @@ static void ma_asio_job__device_start(void* pUserData)
     error = pState->pDriver->start();
     if (error != ASE_OK) {
         InterlockedExchange(&pState->isStarted, 0);
-        ma_log_postf(pJob->pLog, MA_LOG_LEVEL_ERROR, "[ASIO] Failed to start the driver (error %ld).", (long)error);
-        pJob->result = MA_FAILED_TO_START_BACKEND_DEVICE;
+        ma_log_postf(pLog, MA_LOG_LEVEL_ERROR, "[ASIO] Failed to start the driver (error %ld).", (long)error);
+        return MA_FAILED_TO_START_BACKEND_DEVICE;
+    }
+
+    return MA_SUCCESS;
+}
+
+static void ma_asio_job__device_start(void* pUserData)
+{
+    ma_asio_job* pJob = (ma_asio_job*)pUserData;
+    ma_asio_device_state* pState = pJob->pState;
+
+    InterlockedExchange(&pState->wantsStarted, 1);
+
+    /*
+    The driver is gone, which means an earlier restart failed, typically because the hardware was unplugged.
+    Starting the device is the application asking for audio again, so this is the time to give it another go.
+    A successful restart starts the driver by itself.
+    */
+    if (pState->pDriver == NULL) {
+        if (pState->isControlPanelOpen || pState->isConfiguring) {
+            pJob->result = MA_BUSY;
+            return;
+        }
+
+        pJob->result = ma_asio_device_restart_on_driver_thread(pState);
+        if (pJob->result != MA_SUCCESS) {
+            InterlockedExchange(&pState->wantsStarted, 0);
+            pJob->result = MA_FAILED_TO_START_BACKEND_DEVICE;
+        }
+
         return;
     }
 
-    pJob->result = MA_SUCCESS;
+    pJob->result = ma_asio_start_driver(pState, pJob->pLog);
+    if (pJob->result != MA_SUCCESS) {
+        InterlockedExchange(&pState->wantsStarted, 0);
+    }
 }
 
 static void ma_asio_job__device_stop(void* pUserData)
@@ -1579,7 +1783,14 @@ static void ma_asio_job__device_stop(void* pUserData)
     ma_asio_device_state* pState = pJob->pState;
     ASIOError error;
 
+    InterlockedExchange(&pState->wantsStarted, 0);
     InterlockedExchange(&pState->isStarted, 0);
+
+    /* Nothing to stop when the driver is gone. */
+    if (pState->pDriver == NULL) {
+        pJob->result = MA_SUCCESS;
+        return;
+    }
 
     error = pState->pDriver->stop();
     if (error != ASE_OK) {
@@ -1589,6 +1800,118 @@ static void ma_asio_job__device_stop(void* pUserData)
     }
 
     pJob->result = MA_SUCCESS;
+}
+
+/*
+Closes the driver and opens it again with what the device was originally opened with, then tells miniaudio
+about the new sample rate, buffer size and so on so it can rebuild its conversion. The application keeps
+its device, its own format and its callback. This is how ASIO expects a host to apply a change of settings.
+*/
+static ma_result ma_asio_device_restart_on_driver_thread(ma_asio_device_state* pState)
+{
+    ma_device* pDevice = pState->pDevice;
+    ma_log* pLog = ma_device_get_log(pDevice);
+    ma_device_descriptor descriptorPlayback = pState->requestedDescriptorPlayback;
+    ma_device_descriptor descriptorCapture  = pState->requestedDescriptorCapture;
+    ma_result result;
+
+    InterlockedExchange(&pState->isConfiguring, 1);
+
+    ma_asio_close_driver(pState);
+
+    /* Otherwise the driver would be seen as already in use, by this very device. */
+    pState->driverID[0] = '\0';
+
+    pState->isRestarting = MA_TRUE;
+    result = ma_asio_device_init_on_driver_thread(pState, pDevice, &descriptorPlayback, &descriptorCapture);
+    pState->isRestarting = MA_FALSE;
+    if (result == MA_SUCCESS) {
+        result = ma_device_post_init(pDevice, pState->deviceType, &descriptorPlayback, &descriptorCapture);
+    }
+
+    /* The buffer miniaudio passes captured audio through on its way to the callback is sized for the driver's buffer size. */
+    if (result == MA_SUCCESS && pState->deviceType == ma_device_type_duplex) {
+        ma_duplex_rb_uninit(&pDevice->duplexRB);
+        result = ma_duplex_rb_init(pDevice->capture.format, pDevice->capture.channels, pDevice->sampleRate, pDevice->capture.internalSampleRate, pDevice->capture.internalPeriodSizeInFrames, &ma_device_get_context(pDevice)->allocationCallbacks, &pDevice->duplexRB);
+    }
+
+    /*
+    miniaudio also holds on to a little audio between calls, to hand the application blocks of a constant
+    size. What is in there was captured before the restart and would come out as a short burst of old sound.
+    These are put back to the state miniaudio gives them when a device is initialized.
+    */
+    if (result == MA_SUCCESS) {
+        if (pDevice->capture.pIntermediaryBuffer != NULL) {
+            ma_silence_pcm_frames(pDevice->capture.pIntermediaryBuffer, pDevice->capture.intermediaryBufferCap, pDevice->capture.format, pDevice->capture.channels);
+            pDevice->capture.intermediaryBufferLen = pDevice->capture.intermediaryBufferCap;
+        }
+        if (pDevice->playback.pIntermediaryBuffer != NULL) {
+            pDevice->playback.intermediaryBufferLen = 0;
+        }
+    }
+
+    if (result != MA_SUCCESS) {
+        ma_log_postf(pLog, MA_LOG_LEVEL_ERROR, "[ASIO] Failed to restart the driver. The device stays silent until it is started again.");
+
+        ma_asio_close_driver(pState);
+        ma_asio_string_copy(pState->driverID, sizeof(pState->driverID), pState->requestedDeviceID.custom.s);
+        InterlockedExchange(&pState->isConfiguring, 0);
+
+        ma_asio_fire_event(pState, ma_asio_event_type_lost);
+        return result;
+    }
+
+    InterlockedExchange(&pState->isConfiguring, 0);
+    InterlockedExchange(&pState->isResetRequested, 0);
+
+    if (pState->wantsStarted) {
+        result = ma_asio_start_driver(pState, pLog);
+        if (result != MA_SUCCESS) {
+            ma_asio_fire_event(pState, ma_asio_event_type_lost);
+            return result;
+        }
+    }
+
+    ma_log_postf(pLog, MA_LOG_LEVEL_INFO, "[ASIO] Driver restarted: %u Hz, %u frames.", pDevice->sampleRate, pState->bufferSizeInFrames);
+
+    /* What miniaudio's own backends tell an application when the device under it has been swapped for a differently configured one. */
+    ma_asio_post_device_notification(pDevice, ma_device_notification_type_rerouted);
+
+    ma_asio_fire_event(pState, ma_asio_event_type_restarted);
+
+    return MA_SUCCESS;
+}
+
+/* Posted to the driver thread when the driver asks for a reset. */
+static void ma_asio_thread_proc__restart(void* pUserData)
+{
+    ma_asio_device_state* pState = (ma_asio_device_state*)pUserData;
+
+    InterlockedExchange(&pState->isRestartQueued, 0);
+
+    if (pState->isAutomaticRestartDisabled || pState->isConfiguring) {
+        return;
+    }
+
+    /* The driver cannot be released from under its own control panel. The restart happens when the panel closes. */
+    if (pState->isControlPanelOpen) {
+        InterlockedExchange(&pState->isRestartDeferred, 1);
+        return;
+    }
+
+    ma_asio_device_restart_on_driver_thread(pState);
+}
+
+static void ma_asio_job__restart(void* pUserData)
+{
+    ma_asio_job* pJob = (ma_asio_job*)pUserData;
+
+    if (pJob->pState->isControlPanelOpen || pJob->pState->isConfiguring) {
+        pJob->result = MA_BUSY;
+        return;
+    }
+
+    pJob->result = ma_asio_device_restart_on_driver_thread(pJob->pState);
 }
 
 /* Posted to the driver thread rather than run as a job, because a modal control panel does not return until it is closed. */
@@ -1609,6 +1932,62 @@ static void ma_asio_thread_proc__show_control_panel(void* pUserData)
         }
     }
     InterlockedExchange(&pState->isControlPanelOpen, 0);
+
+    /* The user changed something in the panel while it was open. */
+    if (InterlockedExchange(&pState->isRestartDeferred, 0) == 1 && !pState->isAutomaticRestartDisabled) {
+        ma_asio_device_restart_on_driver_thread(pState);
+    }
+}
+
+static void ma_asio_job__get_sample_position(void* pUserData)
+{
+    ma_asio_job* pJob = (ma_asio_job*)pUserData;
+    ASIOSamples samplePosition;
+    ASIOTimeStamp timeStamp;
+
+    if (pJob->pState->pDriver == NULL) {
+        pJob->result = MA_UNAVAILABLE;
+        return;
+    }
+
+    memset(&samplePosition, 0, sizeof(samplePosition));
+    memset(&timeStamp, 0, sizeof(timeStamp));
+
+    if (pJob->pState->pDriver->getSamplePosition(&samplePosition, &timeStamp) != ASE_OK) {
+        pJob->result = MA_UNAVAILABLE;  /* The driver has no position to give, which is the case when it is not running. */
+        return;
+    }
+
+#if NATIVE_INT64
+    pJob->samplePosition          = (ma_uint64)samplePosition;
+    pJob->systemTimeInNanoseconds = (ma_uint64)timeStamp;
+#else
+    pJob->samplePosition          = ((ma_uint64)samplePosition.hi << 32) | (ma_uint64)samplePosition.lo;
+    pJob->systemTimeInNanoseconds = ((ma_uint64)timeStamp.hi      << 32) | (ma_uint64)timeStamp.lo;
+#endif
+
+    pJob->result = MA_SUCCESS;
+}
+
+/* The optional features of ASIO all go through the driver's future() method, which most drivers only implement in part. */
+static void ma_asio_job__future(void* pUserData)
+{
+    ma_asio_job* pJob = (ma_asio_job*)pUserData;
+
+    if (pJob->pState->pDriver == NULL) {
+        pJob->result = MA_UNAVAILABLE;
+        return;
+    }
+
+    pJob->result = (pJob->pState->pDriver->future(pJob->futureSelector, pJob->pFutureParams) == ASE_SUCCESS) ? MA_SUCCESS : MA_NOT_IMPLEMENTED;
+}
+
+static void ma_asio_job__get_driver_version(void* pUserData)
+{
+    ma_asio_job* pJob = (ma_asio_job*)pUserData;
+
+    pJob->driverVersion = (ma_int32)pJob->pDriver->getDriverVersion();
+    pJob->result = MA_SUCCESS;
 }
 
 static void ma_asio_job__get_channel_name(void* pUserData)
@@ -1689,6 +2068,11 @@ static void ma_asio_job__set_clock_source(void* pUserData)
 {
     ma_asio_job* pJob = (ma_asio_job*)pUserData;
 
+    if (pJob->pState->pDriver == NULL) {
+        pJob->result = MA_UNAVAILABLE;
+        return;
+    }
+
     pJob->result = (pJob->pState->pDriver->setClockSource((long)pJob->clockSourceIndex) == ASE_OK) ? MA_SUCCESS : MA_INVALID_ARGS;
 }
 
@@ -1713,7 +2097,7 @@ static void ma_asio_job__query_open_driver(void* pUserData)
     ma_asio_job* pJob = (ma_asio_job*)pUserData;
 
     if (pJob->pState->pDriver == NULL) {
-        pJob->result = MA_INVALID_OPERATION;
+        pJob->result = MA_UNAVAILABLE;
         return;
     }
 
@@ -1772,6 +2156,11 @@ static void ma_asio_job__get_latency(void* pUserData)
 {
     ma_asio_job* pJob = (ma_asio_job*)pUserData;
 
+    if (pJob->pState->pDriver == NULL) {
+        pJob->result = MA_UNAVAILABLE;
+        return;
+    }
+
     pJob->result = (pJob->pState->pDriver->getLatencies(&pJob->inputLatency, &pJob->outputLatency) == ASE_OK) ? MA_SUCCESS : MA_ERROR;
 }
 
@@ -1803,7 +2192,16 @@ static ma_result ma_device_start__asio(ma_device* pDevice)
 static ma_result ma_device_stop__asio(ma_device* pDevice)
 {
     ma_asio_job job;
-    return ma_asio_device_run_job(pDevice, ma_asio_job__device_stop, &job);
+    ma_result result;
+
+    result = ma_asio_device_run_job(pDevice, ma_asio_job__device_stop, &job);
+
+    /* miniaudio sends the "started" notification itself, and leaves this one to the backend. */
+    if (result == MA_SUCCESS) {
+        ma_asio_post_device_notification(pDevice, ma_device_notification_type_stopped);
+    }
+
+    return result;
 }
 
 static ma_result ma_context_uninit__asio(ma_context* pContext)
@@ -2134,6 +2532,270 @@ MA_API ma_bool32 ma_asio_device_is_reset_requested(ma_device* pDevice)
 #else
     (void)pDevice;
     return MA_FALSE;
+#endif
+}
+
+#if defined(MA_HAS_ASIO)
+/* Runs a job the caller has already filled in on the driver thread of an open device. */
+static ma_result ma_asio_device_run_prepared_job(ma_device* pDevice, ma_asio_thread_proc proc, ma_asio_job* pJob)
+{
+    pJob->pState = ma_asio_find_state_by_device(pDevice);
+    if (pJob->pState == NULL) {
+        return MA_INVALID_OPERATION;
+    }
+
+    pJob->pDevice = pDevice;
+    pJob->pLog    = ma_device_get_log(pDevice);
+    pJob->result  = MA_ERROR;
+
+    ma_asio_thread_run(&pJob->pState->thread, proc, pJob);
+
+    return pJob->result;
+}
+
+static ma_result ma_asio_device_future(ma_device* pDevice, long selector, void* pParams)
+{
+    ma_asio_job job;
+
+    memset(&job, 0, sizeof(job));
+    job.futureSelector = selector;
+    job.pFutureParams  = pParams;
+
+    return ma_asio_device_run_prepared_job(pDevice, ma_asio_job__future, &job);
+}
+#endif
+
+MA_API ma_result ma_asio_device_set_event_callback(ma_device* pDevice, ma_asio_event_proc onEvent, void* pUserData)
+{
+#if defined(MA_HAS_ASIO)
+    ma_asio_device_state* pState = ma_asio_find_state_by_device(pDevice);
+
+    if (pState == NULL) {
+        return MA_INVALID_OPERATION;
+    }
+
+    ma_spinlock_lock(&g_maAsioLock);
+    {
+        pState->onEvent        = onEvent;
+        pState->pEventUserData = pUserData;
+    }
+    ma_spinlock_unlock(&g_maAsioLock);
+
+    return MA_SUCCESS;
+#else
+    (void)pDevice; (void)onEvent; (void)pUserData;
+    return MA_INVALID_OPERATION;
+#endif
+}
+
+MA_API ma_uint32 ma_asio_device_get_dropout_count(ma_device* pDevice)
+{
+#if defined(MA_HAS_ASIO)
+    ma_asio_device_state* pState = ma_asio_find_state_by_device(pDevice);
+
+    if (pState == NULL) {
+        return 0;
+    }
+
+    return (ma_uint32)InterlockedCompareExchange(&pState->dropoutCount, 0, 0);
+#else
+    (void)pDevice;
+    return 0;
+#endif
+}
+
+MA_API ma_result ma_asio_device_set_automatic_restart(ma_device* pDevice, ma_bool32 isEnabled)
+{
+#if defined(MA_HAS_ASIO)
+    ma_asio_device_state* pState = ma_asio_find_state_by_device(pDevice);
+
+    if (pState == NULL) {
+        return MA_INVALID_OPERATION;
+    }
+
+    InterlockedExchange(&pState->isAutomaticRestartDisabled, isEnabled ? 0 : 1);
+
+    return MA_SUCCESS;
+#else
+    (void)pDevice; (void)isEnabled;
+    return MA_INVALID_OPERATION;
+#endif
+}
+
+MA_API ma_result ma_asio_device_restart(ma_device* pDevice)
+{
+#if defined(MA_HAS_ASIO)
+    ma_asio_job job;
+
+    memset(&job, 0, sizeof(job));
+
+    return ma_asio_device_run_prepared_job(pDevice, ma_asio_job__restart, &job);
+#else
+    (void)pDevice;
+    return MA_INVALID_OPERATION;
+#endif
+}
+
+MA_API ma_result ma_asio_device_get_sample_position(ma_device* pDevice, ma_uint64* pSamplePosition, ma_uint64* pSystemTimeInNanoseconds)
+{
+#if defined(MA_HAS_ASIO)
+    ma_asio_job job;
+    ma_result result;
+#endif
+
+    if (pSamplePosition != NULL) {
+        *pSamplePosition = 0;
+    }
+    if (pSystemTimeInNanoseconds != NULL) {
+        *pSystemTimeInNanoseconds = 0;
+    }
+
+#if defined(MA_HAS_ASIO)
+    memset(&job, 0, sizeof(job));
+
+    result = ma_asio_device_run_prepared_job(pDevice, ma_asio_job__get_sample_position, &job);
+    if (result != MA_SUCCESS) {
+        return result;
+    }
+
+    if (pSamplePosition != NULL) {
+        *pSamplePosition = job.samplePosition;
+    }
+    if (pSystemTimeInNanoseconds != NULL) {
+        *pSystemTimeInNanoseconds = job.systemTimeInNanoseconds;
+    }
+
+    return MA_SUCCESS;
+#else
+    (void)pDevice;
+    return MA_INVALID_OPERATION;
+#endif
+}
+
+MA_API ma_bool32 ma_asio_device_has_capability(ma_device* pDevice, ma_asio_capability capability)
+{
+#if defined(MA_HAS_ASIO)
+    long selector;
+
+    switch (capability)
+    {
+        case ma_asio_capability_input_monitor:     selector = kAsioCanInputMonitor;   break;
+        case ma_asio_capability_input_gain:        selector = kAsioCanInputGain;      break;
+        case ma_asio_capability_input_meter:       selector = kAsioCanInputMeter;     break;
+        case ma_asio_capability_output_gain:       selector = kAsioCanOutputGain;     break;
+        case ma_asio_capability_output_meter:      selector = kAsioCanOutputMeter;    break;
+        case ma_asio_capability_dropout_reporting: selector = kAsioCanReportOverload; break;
+        default: return MA_FALSE;
+    }
+
+    return ma_asio_device_future(pDevice, selector, NULL) == MA_SUCCESS;
+#else
+    (void)pDevice; (void)capability;
+    return MA_FALSE;
+#endif
+}
+
+MA_API ma_result ma_asio_device_set_input_monitor(ma_device* pDevice, ma_int32 inputChannel, ma_uint32 outputChannel, ma_uint32 gain, ma_uint32 pan, ma_bool32 isEnabled)
+{
+#if defined(MA_HAS_ASIO)
+    ASIOInputMonitor inputMonitor;
+
+    memset(&inputMonitor, 0, sizeof(inputMonitor));
+    inputMonitor.input  = (long)inputChannel;
+    inputMonitor.output = (long)outputChannel;
+    inputMonitor.gain   = (long)((gain < (ma_uint32)MA_ASIO_GAIN_MAX) ? gain : (ma_uint32)MA_ASIO_GAIN_MAX);
+    inputMonitor.pan    = (long)((pan < (ma_uint32)MA_ASIO_PAN_RIGHT) ? pan : (ma_uint32)MA_ASIO_PAN_RIGHT);
+    inputMonitor.state  = isEnabled ? ASIOTrue : ASIOFalse;
+
+    return ma_asio_device_future(pDevice, kAsioSetInputMonitor, &inputMonitor);
+#else
+    (void)pDevice; (void)inputChannel; (void)outputChannel; (void)gain; (void)pan; (void)isEnabled;
+    return MA_INVALID_OPERATION;
+#endif
+}
+
+MA_API ma_result ma_asio_device_set_channel_gain(ma_device* pDevice, ma_device_type deviceType, ma_uint32 channelIndex, ma_uint32 gain)
+{
+#if defined(MA_HAS_ASIO)
+    ASIOChannelControls channelControls;
+
+    if (deviceType != ma_device_type_playback && deviceType != ma_device_type_capture) {
+        return MA_INVALID_ARGS;
+    }
+
+    memset(&channelControls, 0, sizeof(channelControls));
+    channelControls.channel = (long)channelIndex;
+    channelControls.isInput = (deviceType == ma_device_type_capture) ? ASIOTrue : ASIOFalse;
+    channelControls.gain    = (long)((gain < (ma_uint32)MA_ASIO_GAIN_MAX) ? gain : (ma_uint32)MA_ASIO_GAIN_MAX);
+
+    return ma_asio_device_future(pDevice, (deviceType == ma_device_type_capture) ? kAsioSetInputGain : kAsioSetOutputGain, &channelControls);
+#else
+    (void)pDevice; (void)deviceType; (void)channelIndex; (void)gain;
+    return MA_INVALID_OPERATION;
+#endif
+}
+
+MA_API ma_result ma_asio_device_get_channel_meter(ma_device* pDevice, ma_device_type deviceType, ma_uint32 channelIndex, ma_uint32* pLevel)
+{
+#if defined(MA_HAS_ASIO)
+    ASIOChannelControls channelControls;
+    ma_result result;
+#endif
+
+    if (pLevel == NULL) {
+        return MA_INVALID_ARGS;
+    }
+
+    *pLevel = 0;
+
+#if defined(MA_HAS_ASIO)
+    if (deviceType != ma_device_type_playback && deviceType != ma_device_type_capture) {
+        return MA_INVALID_ARGS;
+    }
+
+    memset(&channelControls, 0, sizeof(channelControls));
+    channelControls.channel = (long)channelIndex;
+    channelControls.isInput = (deviceType == ma_device_type_capture) ? ASIOTrue : ASIOFalse;
+
+    result = ma_asio_device_future(pDevice, (deviceType == ma_device_type_capture) ? kAsioGetInputMeter : kAsioGetOutputMeter, &channelControls);
+    if (result != MA_SUCCESS) {
+        return result;
+    }
+
+    *pLevel = (channelControls.meter > 0) ? (ma_uint32)channelControls.meter : 0;
+
+    return MA_SUCCESS;
+#else
+    (void)pDevice; (void)deviceType; (void)channelIndex;
+    return MA_INVALID_OPERATION;
+#endif
+}
+
+MA_API ma_result ma_asio_get_driver_version(ma_context* pContext, const ma_device_id* pDeviceID, ma_int32* pVersion)
+{
+#if defined(MA_HAS_ASIO)
+    ma_asio_job job;
+    ma_result result;
+#endif
+
+    if (pVersion == NULL) {
+        return MA_INVALID_ARGS;
+    }
+
+    *pVersion = 0;
+
+#if defined(MA_HAS_ASIO)
+    memset(&job, 0, sizeof(job));
+
+    result = ma_asio_run_query(pContext, pDeviceID, NULL, ma_asio_job__get_driver_version, &job);
+    if (result == MA_SUCCESS) {
+        *pVersion = job.driverVersion;
+    }
+
+    return result;
+#else
+    (void)pContext; (void)pDeviceID;
+    return MA_INVALID_OPERATION;
 #endif
 }
 

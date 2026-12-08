@@ -47,7 +47,7 @@ if(MINIAUDIO_BUILD_TESTS)
     # Single translation unit, like every other miniaudio test. Uses a simulated driver, so no hardware is needed.
     add_executable(miniaudio_asio_test tests/asio_test.cpp)
     target_include_directories(miniaudio_asio_test SYSTEM PRIVATE "${MINIAUDIO_ASIO_SDK_INCLUDE_DIR}")
-    target_link_libraries(miniaudio_asio_test PRIVATE ole32 advapi32 user32)
+    target_link_libraries(miniaudio_asio_test PRIVATE ole32 advapi32 user32 shell32)
     if(TARGET miniaudio_common_options)
         target_link_libraries(miniaudio_asio_test PRIVATE miniaudio_common_options)
     endif()

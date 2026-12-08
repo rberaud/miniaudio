@@ -14,6 +14,10 @@ Like every other miniaudio test, this is compiled as a single translation unit.
 #include "../../../../miniaudio.c"
 #include "../miniaudio_asio.cpp"
 
+/* The portable layer on top of the backend, to check that it hands over the driver's own answers. */
+#define MA_DEVICE_EXT_ASIO
+#include "../../../device_ext/miniaudio_device_ext.c"
+
 #include <stdio.h>
 
 #if defined(MA_HAS_ASIO)
@@ -138,6 +142,12 @@ struct FakeDriverSpec
     bool hasControlPanel;
     bool isControlPanelModal;               /* Like many real drivers: controlPanel() only returns once the panel is closed. */
     volatile LONG closeControlPanel;        /* Stands for the user closing a modal panel. */
+    long driverVersion;
+    bool supportsInputMonitor;
+    bool supportsGain;
+    bool supportsMeter;
+    bool reportsOverload;
+    long meterLevel;
 
     /* Observations. */
     FakeDriver* pLiveInstance;
@@ -149,6 +159,9 @@ struct FakeDriverSpec
     int setSampleRateCount;
     volatile int controlPanelCount;
     int setClockSourceCount;
+    ASIOInputMonitor lastInputMonitor;
+    ASIOChannelControls lastGain;
+    int setGainCount;
     bool wasCreatedInSingleThreadedApartment;
     DWORD driverThreadID;
 
@@ -156,9 +169,12 @@ struct FakeDriverSpec
         : id(pID), name(pName), inputChannels(8), outputChannels(8), sampleType(ASIOSTInt32LSB), lastInputChannelSampleType(-1),
           sampleRate(48000), minSize(64), maxSize(1024), preferredSize(256), granularity(32), initSucceeds(true), supportsOutputReady(true),
           inputLatency(111), outputLatency(222), currentClockSource(0), hasControlPanel(true), isControlPanelModal(false), closeControlPanel(0),
+          driverVersion(7), supportsInputMonitor(false), supportsGain(false), supportsMeter(false), reportsOverload(false), meterLevel(0), setGainCount(0),
           pLiveInstance(NULL), createCount(0), destroyCount(0), startCount(0), stopCount(0),
           outputReadyCount(0), setSampleRateCount(0), controlPanelCount(0), setClockSourceCount(0), wasCreatedInSingleThreadedApartment(false), driverThreadID(0)
     {
+        memset(&lastInputMonitor, 0, sizeof(lastInputMonitor));
+        memset(&lastGain, 0, sizeof(lastGain));
         supportedSampleRates.push_back(44100);
         supportedSampleRates.push_back(48000);
         supportedSampleRates.push_back(96000);
@@ -227,7 +243,7 @@ public:
 
     virtual long getDriverVersion()
     {
-        return 1;
+        return m_pSpec->driverVersion;
     }
 
     virtual void getErrorMessage(char* pMessage)
@@ -343,8 +359,19 @@ public:
 
     virtual ASIOError getSamplePosition(ASIOSamples* pPosition, ASIOTimeStamp* pTimeStamp)
     {
+        checkThread();
         memset(pPosition, 0, sizeof(*pPosition));
         memset(pTimeStamp, 0, sizeof(*pTimeStamp));
+
+        if (!m_isStarted) {
+            return ASE_SPNotAdvancing;
+        }
+
+        /* Values which only come out right if both halves of the 64 bit numbers are put back together. */
+        pPosition->hi  = 1;
+        pPosition->lo  = 1000;
+        pTimeStamp->hi = 2;
+        pTimeStamp->lo = 5;
         return ASE_OK;
     }
 
@@ -424,9 +451,52 @@ public:
 
     virtual ASIOError future(long selector, void* pOpt)
     {
-        (void)selector;
-        (void)pOpt;
-        return ASE_InvalidParameter;
+        checkThread();
+
+        switch (selector)
+        {
+            case kAsioCanInputMonitor:   return m_pSpec->supportsInputMonitor ? ASE_SUCCESS : ASE_NotPresent;
+            case kAsioCanInputGain:
+            case kAsioCanOutputGain:     return m_pSpec->supportsGain         ? ASE_SUCCESS : ASE_NotPresent;
+            case kAsioCanInputMeter:
+            case kAsioCanOutputMeter:    return m_pSpec->supportsMeter        ? ASE_SUCCESS : ASE_NotPresent;
+            case kAsioCanReportOverload: return m_pSpec->reportsOverload      ? ASE_SUCCESS : ASE_NotPresent;
+
+            case kAsioSetInputMonitor:
+            {
+                if (!m_pSpec->supportsInputMonitor) {
+                    return ASE_NotPresent;
+                }
+
+                m_pSpec->lastInputMonitor = *(ASIOInputMonitor*)pOpt;
+                return ASE_SUCCESS;
+            }
+
+            case kAsioSetInputGain:
+            case kAsioSetOutputGain:
+            {
+                if (!m_pSpec->supportsGain) {
+                    return ASE_NotPresent;
+                }
+
+                m_pSpec->lastGain = *(ASIOChannelControls*)pOpt;
+                m_pSpec->setGainCount += 1;
+                return ASE_SUCCESS;
+            }
+
+            case kAsioGetInputMeter:
+            case kAsioGetOutputMeter:
+            {
+                if (!m_pSpec->supportsMeter) {
+                    return ASE_NotPresent;
+                }
+
+                ((ASIOChannelControls*)pOpt)->meter = m_pSpec->meterLevel + ((ASIOChannelControls*)pOpt)->channel;
+                return ASE_SUCCESS;
+            }
+
+            default: return ASE_InvalidParameter;
+        }
     }
 
     virtual ASIOError outputReady()
@@ -480,6 +550,11 @@ public:
         }
 
         return NULL;
+    }
+
+    void sendSampleRateDidChange(ASIOSampleRate sampleRate)
+    {
+        m_pCallbacks->sampleRateDidChange(sampleRate);
     }
 
     long sendMessage(long selector, long value)
@@ -1453,7 +1528,8 @@ static void test_start_stop_and_driver_messages()
         CHECK(pDriver->sendMessage(kAsioSelectorSupported, kAsioSupportsTimeInfo) == 0);
         CHECK(pDriver->sendMessage(kAsioBufferSizeChange, 512) == 0);
 
-        /* The user changing settings in the driver's panel ends up as a reset request the application can see. */
+        /* With the automatic restart turned off, the user changing settings in the driver's panel ends up as a reset request the application can see. */
+        CHECK_RESULT(ma_asio_device_set_automatic_restart(&device, MA_FALSE), MA_SUCCESS);
         CHECK(ma_asio_device_is_reset_requested(&device) == MA_FALSE);
         CHECK(pDriver->sendMessage(kAsioResetRequest, 0) == 1);
         CHECK(ma_asio_device_is_reset_requested(&device) == MA_TRUE);
@@ -1703,6 +1779,684 @@ static void test_control_panel()
     ma_context_uninit(&context);
 }
 
+struct EventCounts
+{
+    volatile LONG counts[8];
+    volatile LONG reroutedCount;
+    volatile LONG startedCount;
+    volatile LONG stoppedCount;
+
+    EventCounts() { memset(this, 0, sizeof(*this)); }
+};
+
+static EventCounts* g_pEventCounts = NULL;  /* miniaudio's notification callback has no user data of its own. */
+
+static void event_callback(ma_device* pDevice, ma_asio_event_type type, void* pUserData)
+{
+    (void)pDevice;
+    InterlockedIncrement(&((EventCounts*)pUserData)->counts[type]);
+}
+
+static void notification_callback(const ma_device_notification* pNotification)
+{
+    if (g_pEventCounts == NULL) {
+        return;
+    }
+
+    if (pNotification->type == ma_device_notification_type_rerouted) { InterlockedIncrement(&g_pEventCounts->reroutedCount); }
+    if (pNotification->type == ma_device_notification_type_started)  { InterlockedIncrement(&g_pEventCounts->startedCount);  }
+    if (pNotification->type == ma_device_notification_type_stopped)  { InterlockedIncrement(&g_pEventCounts->stoppedCount);  }
+}
+
+static bool wait_for_long(const volatile LONG* pValue, LONG expected)
+{
+    for (int i = 0; i < 300; i += 1) {
+        if (*pValue == expected) {
+            return true;
+        }
+        Sleep(10);
+    }
+
+    return false;
+}
+
+/* What an application which knows nothing about ASIO relies on: the things ASIO cannot do fail cleanly, and say so. */
+static void test_limits_are_reported_cleanly()
+{
+    ma_context context;
+    ma_device device;
+    ma_device device2;
+    CallbackState state;
+    CallbackState state2;
+    EventCounts events;
+    ma_device_id id = make_device_id("{A}");
+
+    printf("Limits of ASIO as seen through miniaudio\n");
+
+    clear_specs();
+    FakeDriverSpec* pSpec = add_spec("{A}", "Fake Interface A");
+    g_pEventCounts = &events;
+
+    CHECK_RESULT(init_context(&context), MA_SUCCESS);
+
+    /* Recording what the computer plays is not something ASIO does. Refused, and the driver is not left loaded. */
+    CHECK(ma_context_is_loopback_supported(&context) == MA_FALSE);
+    {
+        ma_device_config config = make_device_config(ma_device_type_loopback, 2, &state);
+        config.capture.pDeviceID = &id;
+        CHECK_RESULT(ma_device_init(&context, &config, &device), MA_DEVICE_TYPE_NOT_SUPPORTED);
+        CHECK(pSpec->destroyCount == pSpec->createCount);
+    }
+
+    /* ASIO is always exclusive. Asking for either share mode works. */
+    {
+        ma_device_config config = make_device_config(ma_device_type_playback, 2, &state);
+        config.playback.pDeviceID = &id;
+        config.playback.shareMode = ma_share_mode_exclusive;
+        CHECK_RESULT(ma_device_init(&context, &config, &device), MA_SUCCESS);
+        ma_device_uninit(&device);
+
+        config.playback.shareMode = ma_share_mode_shared;
+        CHECK_RESULT(ma_device_init(&context, &config, &device), MA_SUCCESS);
+        ma_device_uninit(&device);
+    }
+
+    /*
+    A playback device and a separate capture device on the same interface, which works with most other
+    backends: the second one is refused with MA_BUSY, and the first one is left undisturbed.
+    */
+    {
+        ma_device_config config = make_device_config(ma_device_type_playback, 2, &state);
+        config.playback.pDeviceID    = &id;
+        config.notificationCallback  = notification_callback;
+        CHECK_RESULT(ma_device_init(&context, &config, &device), MA_SUCCESS);
+
+        ma_device_config config2 = make_device_config(ma_device_type_capture, 2, &state2);
+        config2.capture.pDeviceID = &id;
+        CHECK_RESULT(ma_device_init(&context, &config2, &device2), MA_BUSY);
+        CHECK(pSpec->createCount - pSpec->destroyCount == 1);
+
+        /* The usual notifications are sent. */
+        CHECK_RESULT(ma_device_start(&device), MA_SUCCESS);
+        CHECK(events.startedCount == 1);
+        CHECK(ma_device_is_started(&device) == MA_TRUE);
+
+        if (pSpec->pLiveInstance != NULL) {
+            pSpec->pLiveInstance->pump(3);
+        }
+        CHECK(state.callbackCount > 0);
+
+        /* Starting twice and stopping twice does not reach the driver twice. */
+        ma_device_start(&device);
+        CHECK(pSpec->startCount == 1);
+
+        CHECK_RESULT(ma_device_set_master_volume(&device, 0.5f), MA_SUCCESS);
+
+        CHECK_RESULT(ma_device_stop(&device), MA_SUCCESS);
+        CHECK(events.stoppedCount == 1);
+        ma_device_stop(&device);
+        CHECK(pSpec->stopCount == 1);
+
+        ma_device_uninit(&device);
+    }
+
+    /* A driver whose hardware is not connected. */
+    {
+        pSpec->initSucceeds = false;
+
+        ma_device_config config = make_device_config(ma_device_type_playback, 2, &state);
+        config.playback.pDeviceID = &id;
+        CHECK(ma_device_init(&context, &config, &device) != MA_SUCCESS);
+        CHECK(pSpec->destroyCount == pSpec->createCount);
+
+        pSpec->initSucceeds = true;
+    }
+
+    ma_context_uninit(&context);
+
+    /* More devices at once than the backend has room for: the one too many is refused, and its driver released. */
+    {
+        ma_device devices[MA_ASIO_MAX_DEVICES + 1];
+        CallbackState states[MA_ASIO_MAX_DEVICES + 1];
+        FakeDriverSpec* pSpecs[MA_ASIO_MAX_DEVICES + 1];
+        ma_device_id ids[MA_ASIO_MAX_DEVICES + 1];
+
+        clear_specs();
+        for (int i = 0; i < MA_ASIO_MAX_DEVICES + 1; i += 1) {
+            char driverID[8];
+            snprintf(driverID, sizeof(driverID), "{%d}", i);
+            pSpecs[i] = add_spec(driverID, "Fake Interface");
+            ids[i]    = make_device_id(driverID);
+        }
+
+        CHECK_RESULT(init_context(&context), MA_SUCCESS);
+
+        for (int i = 0; i < MA_ASIO_MAX_DEVICES + 1; i += 1) {
+            ma_device_config config = make_device_config(ma_device_type_playback, 2, &states[i]);
+            config.playback.pDeviceID = &ids[i];
+            CHECK_RESULT(ma_device_init(&context, &config, &devices[i]), (i < MA_ASIO_MAX_DEVICES) ? MA_SUCCESS : MA_BUSY);
+        }
+
+        CHECK(pSpecs[MA_ASIO_MAX_DEVICES]->destroyCount == pSpecs[MA_ASIO_MAX_DEVICES]->createCount);
+
+        /* Closing one makes room. */
+        ma_device_uninit(&devices[0]);
+        {
+            ma_device_config config = make_device_config(ma_device_type_playback, 2, &states[MA_ASIO_MAX_DEVICES]);
+            config.playback.pDeviceID = &ids[MA_ASIO_MAX_DEVICES];
+            CHECK_RESULT(ma_device_init(&context, &config, &devices[MA_ASIO_MAX_DEVICES]), MA_SUCCESS);
+        }
+
+        for (int i = 1; i < MA_ASIO_MAX_DEVICES + 1; i += 1) {
+            ma_device_uninit(&devices[i]);
+        }
+
+        ma_context_uninit(&context);
+    }
+
+    g_pEventCounts = NULL;
+}
+
+/* The user changing the buffer size or the sample rate in the driver's panel while an application is running. */
+static void test_restart()
+{
+    ma_context context;
+    ma_device device;
+    CallbackState state;
+    EventCounts events;
+    ma_device_id id = make_device_id("{A}");
+    ma_uint32 inputLatency;
+    ma_uint32 outputLatency;
+
+    printf("Restart after a change of driver settings\n");
+
+    clear_specs();
+    FakeDriverSpec* pSpec = add_spec("{A}", "Fake Interface A");
+    pSpec->inputChannels  = 4;
+    pSpec->outputChannels = 4;
+    pSpec->sampleType     = ASIOSTFloat32LSB;
+    g_pEventCounts = &events;
+
+    CHECK_RESULT(init_context(&context), MA_SUCCESS);
+
+    /* The application explicitly asks for 48000 Hz and 128 frames. */
+    ma_device_config config = make_device_config(ma_device_type_duplex, 4, &state);
+    config.capture.pDeviceID    = &id;
+    config.playback.pDeviceID   = &id;
+    config.periodSizeInFrames   = 128;
+    config.notificationCallback = notification_callback;
+    CHECK_RESULT(ma_device_init(&context, &config, &device), MA_SUCCESS);
+    CHECK_RESULT(ma_asio_device_set_event_callback(&device, event_callback, &events), MA_SUCCESS);
+    CHECK(device.playback.internalPeriodSizeInFrames == 128);
+
+    CHECK_RESULT(ma_device_start(&device), MA_SUCCESS);
+    if (pSpec->pLiveInstance != NULL) {
+        pSpec->pLiveInstance->pump(5);
+    }
+    CHECK(state.callbackCount > 0);
+
+    /* The user selects 512 frames in the driver's panel. The driver asks to be reset. */
+    pSpec->preferredSize = 512;
+    if (pSpec->pLiveInstance != NULL) {
+        CHECK(pSpec->pLiveInstance->sendMessage(kAsioResetRequest, 0) == 1);
+    }
+
+    CHECK(wait_for_long(&events.counts[ma_asio_event_type_restarted], 1));
+    CHECK(events.counts[ma_asio_event_type_reset_requested] == 1);
+    CHECK(events.reroutedCount == 1);                               /* What an application unaware of ASIO gets told. */
+    CHECK(pSpec->createCount == 2 && pSpec->destroyCount == 1);     /* Closed and opened again. */
+    CHECK(pSpec->startCount == 2);                                  /* And running again, without the application doing anything. */
+    CHECK(ma_asio_device_is_reset_requested(&device) == MA_FALSE);
+    CHECK(ma_device_is_started(&device) == MA_TRUE);
+
+    /* The user's choice wins over the 128 frames the application asked for. The application's side is unchanged. */
+    CHECK(device.playback.internalPeriodSizeInFrames == 512);
+    CHECK(device.capture.internalPeriodSizeInFrames  == 512);
+    CHECK(device.sampleRate == 48000 && device.playback.channels == 4 && device.capture.channels == 4);
+
+    /* Audio flows through the new driver instance: what comes in on an input comes out of the matching output. */
+    {
+        FakeDriver* pDriver = pSpec->pLiveInstance;
+        CHECK(pDriver != NULL);
+        if (pDriver != NULL) {
+            CHECK(pDriver->getBufferSizeInUse() == 512);
+            pDriver->pump(20);
+
+            for (ma_uint32 iChannel = 0; iChannel < 4; iChannel += 1) {
+                const std::vector<float>* pRecorded = pDriver->getRecordedOutput((long)iChannel);
+                CHECK(pRecorded != NULL);
+                if (pRecorded != NULL) {
+                    size_t iFirst = 0;
+                    while (iFirst < pRecorded->size() && (*pRecorded)[iFirst] == 0) {
+                        iFirst += 1;
+                    }
+
+                    CHECK(pRecorded->size() - iFirst >= (size_t)512 * 10);
+                    if (pRecorded->size() > iFirst) {
+                        CHECK(is_pattern_continuous(&(*pRecorded)[iFirst], pRecorded->size() - iFirst, 1, iChannel));
+                    }
+                }
+            }
+        }
+    }
+
+    /* The user now selects 96000 Hz. The driver says so through its other callback. The application stays at 48000 and miniaudio converts. */
+    pSpec->sampleRate = 96000;
+    if (pSpec->pLiveInstance != NULL) {
+        pSpec->pLiveInstance->sendSampleRateDidChange(96000);
+    }
+
+    CHECK(wait_for_long(&events.counts[ma_asio_event_type_restarted], 2));
+    CHECK(pSpec->sampleRate == 96000);                              /* Not put back to 48000 behind the user's back. */
+    CHECK(device.playback.internalSampleRate == 96000 && device.capture.internalSampleRate == 96000);
+    CHECK(device.sampleRate == 48000);
+    CHECK(device.playback.internalPeriodSizeInFrames == 512);       /* Still the user's buffer size. */
+    {
+        ma_uint32 callbackCountBefore = state.callbackCount;
+        if (pSpec->pLiveInstance != NULL) {
+            pSpec->pLiveInstance->pump(10);
+        }
+        CHECK(state.callbackCount > callbackCountBefore);
+    }
+
+    /* The hardware gets unplugged: the driver asks for a reset and can no longer be opened. */
+    pSpec->initSucceeds = false;
+    if (pSpec->pLiveInstance != NULL) {
+        pSpec->pLiveInstance->sendMessage(kAsioResetRequest, 0);
+    }
+
+    CHECK(wait_for_long(&events.counts[ma_asio_event_type_lost], 1));
+    CHECK(pSpec->pLiveInstance == NULL && pSpec->destroyCount == pSpec->createCount);
+
+    /* Nothing crashes on a device which has lost its driver, and every call says what is going on. */
+    CHECK_RESULT(ma_asio_device_get_latency(&device, &inputLatency, &outputLatency), MA_UNAVAILABLE);
+    {
+        char name[MA_ASIO_NAME_CAP];
+        ma_asio_buffer_size_range range;
+        CHECK_RESULT(ma_asio_device_get_channel_name(&device, ma_device_type_playback, 0, name, sizeof(name)), MA_UNAVAILABLE);
+        CHECK_RESULT(ma_asio_device_get_buffer_size_range(&device, &range), MA_UNAVAILABLE);
+        CHECK_RESULT(ma_asio_device_set_clock_source(&device, 0), MA_UNAVAILABLE);
+        CHECK_RESULT(ma_asio_device_get_sample_position(&device, NULL, NULL), MA_UNAVAILABLE);
+        CHECK(ma_asio_device_has_capability(&device, ma_asio_capability_input_monitor) == MA_FALSE);
+    }
+    CHECK(ma_asio_device_is_reset_requested(&device) == MA_TRUE);
+    CHECK_RESULT(ma_asio_device_restart(&device), MA_FAILED_TO_OPEN_BACKEND_DEVICE);
+    CHECK_RESULT(ma_device_stop(&device), MA_SUCCESS);
+    CHECK(ma_device_start(&device) != MA_SUCCESS);                  /* Still unplugged. */
+    CHECK(ma_device_is_started(&device) == MA_FALSE);
+
+    /* Plugged back in: starting the device is all it takes. */
+    pSpec->initSucceeds = true;
+    {
+        int startCountBefore = pSpec->startCount;
+        ma_uint32 callbackCountBefore = state.callbackCount;
+
+        CHECK_RESULT(ma_device_start(&device), MA_SUCCESS);
+        CHECK(pSpec->pLiveInstance != NULL);
+        CHECK(pSpec->startCount == startCountBefore + 1);
+        CHECK(ma_asio_device_is_reset_requested(&device) == MA_FALSE);
+
+        if (pSpec->pLiveInstance != NULL) {
+            pSpec->pLiveInstance->pump(10);
+        }
+        CHECK(state.callbackCount > callbackCountBefore);
+        CHECK_RESULT(ma_asio_device_get_latency(&device, &inputLatency, &outputLatency), MA_SUCCESS);
+    }
+
+    /* A reset request while the driver's modal panel is open, which is where the user changes things: applied when the panel closes. */
+    {
+        int createCountBefore = pSpec->createCount;
+        LONG restartedCountBefore = events.counts[ma_asio_event_type_restarted];
+
+        pSpec->isControlPanelModal = true;
+        pSpec->closeControlPanel   = 0;
+        CHECK_RESULT(ma_asio_device_show_control_panel(&device), MA_SUCCESS);
+        CHECK(wait_for_control_panel(&device, MA_TRUE));
+
+        pSpec->preferredSize = 256;
+        if (pSpec->pLiveInstance != NULL) {
+            pSpec->pLiveInstance->sendMessage(kAsioResetRequest, 0);
+        }
+
+        Sleep(150);
+        CHECK(pSpec->createCount == createCountBefore);
+        CHECK(ma_asio_device_is_reset_requested(&device) == MA_TRUE);
+        CHECK_RESULT(ma_asio_device_restart(&device), MA_BUSY);
+
+        InterlockedExchange(&pSpec->closeControlPanel, 1);
+        CHECK(wait_for_long(&events.counts[ma_asio_event_type_restarted], restartedCountBefore + 1));
+        CHECK(pSpec->createCount == createCountBefore + 1);
+        CHECK(device.playback.internalPeriodSizeInFrames == 256);
+
+        pSpec->isControlPanelModal = false;
+    }
+
+    /* With the automatic restart turned off, the application decides when. */
+    {
+        int createCountBefore = pSpec->createCount;
+
+        CHECK_RESULT(ma_asio_device_set_automatic_restart(&device, MA_FALSE), MA_SUCCESS);
+        pSpec->preferredSize = 1024;
+        if (pSpec->pLiveInstance != NULL) {
+            pSpec->pLiveInstance->sendMessage(kAsioResetRequest, 0);
+        }
+
+        Sleep(150);
+        CHECK(pSpec->createCount == createCountBefore);
+        CHECK(ma_asio_device_is_reset_requested(&device) == MA_TRUE);
+
+        CHECK_RESULT(ma_asio_device_restart(&device), MA_SUCCESS);
+        CHECK(pSpec->createCount == createCountBefore + 1);
+        CHECK(ma_asio_device_is_reset_requested(&device) == MA_FALSE);
+        CHECK(device.playback.internalPeriodSizeInFrames == 1024);
+    }
+
+    ma_device_uninit(&device);
+    CHECK(pSpec->destroyCount == pSpec->createCount);
+
+    CHECK_RESULT(ma_asio_device_restart(&device), MA_INVALID_OPERATION);
+    CHECK_RESULT(ma_asio_device_set_automatic_restart(&device, MA_TRUE), MA_INVALID_OPERATION);
+
+    ma_context_uninit(&context);
+    g_pEventCounts = NULL;
+}
+
+static void test_events_and_hardware_controls()
+{
+    ma_context context;
+    ma_device device;
+    CallbackState state;
+    EventCounts events;
+    ma_device_id id = make_device_id("{A}");
+    ma_uint64 samplePosition;
+    ma_uint64 systemTime;
+    ma_uint32 level;
+    ma_int32 version;
+
+    printf("Events and hardware controls\n");
+
+    clear_specs();
+    FakeDriverSpec* pSpec = add_spec("{A}", "Fake Interface A");
+
+    CHECK_RESULT(init_context(&context), MA_SUCCESS);
+
+    CHECK_RESULT(ma_asio_get_driver_version(&context, &id, &version), MA_SUCCESS);
+    CHECK(version == 7);
+
+    ma_device_config config = make_device_config(ma_device_type_duplex, 2, &state);
+    config.capture.pDeviceID  = &id;
+    config.playback.pDeviceID = &id;
+    CHECK_RESULT(ma_device_init(&context, &config, &device), MA_SUCCESS);
+    CHECK_RESULT(ma_asio_device_set_event_callback(&device, event_callback, &events), MA_SUCCESS);
+
+    FakeDriver* pDriver = pSpec->pLiveInstance;
+    CHECK(pDriver != NULL);
+    if (pDriver != NULL) {
+        /* Dropouts: counted, and reported as they happen. */
+        CHECK(pDriver->sendMessage(kAsioSelectorSupported, kAsioOverload) == 1);
+        CHECK(ma_asio_device_get_dropout_count(&device) == 0);
+        CHECK(pDriver->sendMessage(kAsioOverload, 0) == 1);
+        CHECK(pDriver->sendMessage(kAsioOverload, 0) == 1);
+        CHECK(ma_asio_device_get_dropout_count(&device) == 2);
+        CHECK(events.counts[ma_asio_event_type_dropout] == 2);
+
+        CHECK(pDriver->sendMessage(kAsioLatenciesChanged, 0) == 1);
+        CHECK(events.counts[ma_asio_event_type_latency_changed] == 1);
+        CHECK(pDriver->sendMessage(kAsioResyncRequest, 0) == 1);
+        CHECK(events.counts[ma_asio_event_type_resync] == 1);
+
+        /* Removing the callback stops the events, not the counting. */
+        CHECK_RESULT(ma_asio_device_set_event_callback(&device, NULL, NULL), MA_SUCCESS);
+        pDriver->sendMessage(kAsioOverload, 0);
+        CHECK(events.counts[ma_asio_event_type_dropout] == 2);
+        CHECK(ma_asio_device_get_dropout_count(&device) == 3);
+    }
+
+    /* The driver's clock only exists while it runs. */
+    CHECK_RESULT(ma_asio_device_get_sample_position(&device, &samplePosition, &systemTime), MA_UNAVAILABLE);
+    CHECK_RESULT(ma_device_start(&device), MA_SUCCESS);
+    CHECK_RESULT(ma_asio_device_get_sample_position(&device, &samplePosition, &systemTime), MA_SUCCESS);
+    CHECK(samplePosition == (((ma_uint64)1 << 32) | 1000));
+    CHECK(systemTime     == (((ma_uint64)2 << 32) | 5));
+    CHECK_RESULT(ma_asio_device_get_sample_position(&device, NULL, NULL), MA_SUCCESS);
+    CHECK_RESULT(ma_device_stop(&device), MA_SUCCESS);
+
+    /* A driver with none of the optional hardware controls, which is most of them. */
+    CHECK(ma_asio_device_has_capability(&device, ma_asio_capability_input_monitor)     == MA_FALSE);
+    CHECK(ma_asio_device_has_capability(&device, ma_asio_capability_input_gain)        == MA_FALSE);
+    CHECK(ma_asio_device_has_capability(&device, ma_asio_capability_output_meter)      == MA_FALSE);
+    CHECK(ma_asio_device_has_capability(&device, ma_asio_capability_dropout_reporting) == MA_FALSE);
+    CHECK_RESULT(ma_asio_device_set_input_monitor(&device, 0, 0, MA_ASIO_GAIN_UNITY, MA_ASIO_PAN_CENTER, MA_TRUE), MA_NOT_IMPLEMENTED);
+    CHECK_RESULT(ma_asio_device_set_channel_gain(&device, ma_device_type_capture, 0, MA_ASIO_GAIN_UNITY), MA_NOT_IMPLEMENTED);
+    level = 99;
+    CHECK_RESULT(ma_asio_device_get_channel_meter(&device, ma_device_type_capture, 0, &level), MA_NOT_IMPLEMENTED);
+    CHECK(level == 0);
+
+    /* A driver with all of them. */
+    pSpec->supportsInputMonitor = true;
+    pSpec->supportsGain         = true;
+    pSpec->supportsMeter        = true;
+    pSpec->reportsOverload      = true;
+    pSpec->meterLevel           = 5000;
+
+    CHECK(ma_asio_device_has_capability(&device, ma_asio_capability_input_monitor)     == MA_TRUE);
+    CHECK(ma_asio_device_has_capability(&device, ma_asio_capability_input_gain)        == MA_TRUE);
+    CHECK(ma_asio_device_has_capability(&device, ma_asio_capability_input_meter)       == MA_TRUE);
+    CHECK(ma_asio_device_has_capability(&device, ma_asio_capability_output_gain)       == MA_TRUE);
+    CHECK(ma_asio_device_has_capability(&device, ma_asio_capability_output_meter)      == MA_TRUE);
+    CHECK(ma_asio_device_has_capability(&device, ma_asio_capability_dropout_reporting) == MA_TRUE);
+
+    CHECK_RESULT(ma_asio_device_set_input_monitor(&device, 1, 2, MA_ASIO_GAIN_UNITY, MA_ASIO_PAN_RIGHT, MA_TRUE), MA_SUCCESS);
+    CHECK(pSpec->lastInputMonitor.input == 1 && pSpec->lastInputMonitor.output == 2 && pSpec->lastInputMonitor.gain == 0x20000000 && pSpec->lastInputMonitor.pan == 0x7FFFFFFF && pSpec->lastInputMonitor.state == ASIOTrue);
+    CHECK_RESULT(ma_asio_device_set_input_monitor(&device, -1, 0, 0xFFFFFFFF, 0xFFFFFFFF, MA_FALSE), MA_SUCCESS);    /* All inputs, off. Out of range values are clamped. */
+    CHECK(pSpec->lastInputMonitor.input == -1 && pSpec->lastInputMonitor.gain == 0x7FFFFFFF && pSpec->lastInputMonitor.pan == 0x7FFFFFFF && pSpec->lastInputMonitor.state == ASIOFalse);
+
+    CHECK_RESULT(ma_asio_device_set_channel_gain(&device, ma_device_type_capture, 1, 1234), MA_SUCCESS);
+    CHECK(pSpec->lastGain.channel == 1 && pSpec->lastGain.isInput == ASIOTrue && pSpec->lastGain.gain == 1234);
+    CHECK_RESULT(ma_asio_device_set_channel_gain(&device, ma_device_type_playback, 0, MA_ASIO_GAIN_UNITY), MA_SUCCESS);
+    CHECK(pSpec->lastGain.channel == 0 && pSpec->lastGain.isInput == ASIOFalse && pSpec->lastGain.gain == 0x20000000);
+    CHECK_RESULT(ma_asio_device_set_channel_gain(&device, ma_device_type_duplex, 0, 0), MA_INVALID_ARGS);
+    CHECK(pSpec->setGainCount == 2);
+
+    CHECK_RESULT(ma_asio_device_get_channel_meter(&device, ma_device_type_playback, 1, &level), MA_SUCCESS);
+    CHECK(level == 5001);
+    CHECK_RESULT(ma_asio_device_get_channel_meter(&device, ma_device_type_capture, 0, NULL), MA_INVALID_ARGS);
+
+    ma_device_uninit(&device);
+
+    /* All of it is safe on a device which is not an ASIO device. */
+    CHECK_RESULT(ma_asio_device_set_event_callback(&device, event_callback, &events), MA_INVALID_OPERATION);
+    CHECK(ma_asio_device_get_dropout_count(&device) == 0);
+    CHECK_RESULT(ma_asio_device_get_sample_position(&device, &samplePosition, &systemTime), MA_INVALID_OPERATION);
+    CHECK(ma_asio_device_has_capability(&device, ma_asio_capability_input_monitor) == MA_FALSE);
+    CHECK_RESULT(ma_asio_device_set_input_monitor(&device, 0, 0, 0, 0, MA_TRUE), MA_INVALID_OPERATION);
+    CHECK_RESULT(ma_asio_device_set_channel_gain(&device, ma_device_type_capture, 0, 0), MA_INVALID_OPERATION);
+    CHECK_RESULT(ma_asio_device_get_channel_meter(&device, ma_device_type_capture, 0, &level), MA_INVALID_OPERATION);
+    CHECK_RESULT(ma_asio_get_driver_version(&context, &id, NULL), MA_INVALID_ARGS);
+
+    ma_context_uninit(&context);
+}
+
+static void ext_event_callback(ma_device* pDevice, ma_device_ext_event_type type, void* pUserData)
+{
+    (void)pDevice;
+    InterlockedIncrement(&((EventCounts*)pUserData)->counts[type]);
+}
+
+/*
+The device extras layer (extras/device_ext) is what an application uses to get channel names, buffer sizes,
+latency, clock sources, the settings window and dropouts on any backend. On an ASIO device every answer has
+to be the driver's, and be labelled as such.
+*/
+static void test_portable_layer()
+{
+    ma_context context;
+    ma_device device;
+    CallbackState state;
+    EventCounts events;
+    ma_device_id id = make_device_id("{A}");
+    ma_device_ext_source source;
+    ma_device_ext_monitor monitor;
+    ma_device_ext_monitor monitor2;
+
+    printf("Portable layer on an ASIO device\n");
+
+    clear_specs();
+    FakeDriverSpec* pSpec = add_spec("{A}", "Fake Interface A");
+    pSpec->clockSourceNames.push_back("Internal");
+    pSpec->clockSourceNames.push_back("S/PDIF");
+
+    CHECK_RESULT(init_context(&context), MA_SUCCESS);
+
+    ma_device_config config = make_device_config(ma_device_type_duplex, 2, &state);
+    config.capture.pDeviceID  = &id;
+    config.playback.pDeviceID = &id;
+    CHECK_RESULT(ma_device_init(&context, &config, &device), MA_SUCCESS);
+
+    FakeDriver* pDriver = pSpec->pLiveInstance;
+    CHECK(pDriver != NULL);
+
+    CHECK(ma_device_ext_get_source(&device, ma_device_ext_feature_channel_names)     == ma_device_ext_source_backend);
+    CHECK(ma_device_ext_get_source(&device, ma_device_ext_feature_buffer_size_range) == ma_device_ext_source_backend);
+    CHECK(ma_device_ext_get_source(&device, ma_device_ext_feature_latency)           == ma_device_ext_source_backend);
+    CHECK(ma_device_ext_get_source(&device, ma_device_ext_feature_clock_sources)     == ma_device_ext_source_backend);
+    CHECK(ma_device_ext_get_source(&device, ma_device_ext_feature_settings_window)   == ma_device_ext_source_backend);
+    CHECK(ma_device_ext_get_source(&device, ma_device_ext_feature_dropouts)          == ma_device_ext_source_estimated);  /* This driver does not report them. */
+
+    /* Channel names. */
+    {
+        char nameExt[MA_DEVICE_EXT_NAME_CAP];
+        char nameASIO[MA_ASIO_NAME_CAP];
+
+        CHECK_RESULT(ma_asio_device_get_channel_name(&device, ma_device_type_capture, 1, nameASIO, sizeof(nameASIO)), MA_SUCCESS);
+        CHECK_RESULT(ma_device_ext_get_channel_name(&device, ma_device_type_capture, 1, nameExt, sizeof(nameExt), &source), MA_SUCCESS);
+        CHECK(strcmp(nameExt, nameASIO) == 0 && nameExt[0] != '\0');
+        CHECK(source == ma_device_ext_source_backend);
+
+        CHECK_RESULT(ma_asio_device_get_channel_name(&device, ma_device_type_playback, 0, nameASIO, sizeof(nameASIO)), MA_SUCCESS);
+        CHECK_RESULT(ma_device_ext_get_channel_name(&device, ma_device_type_playback, 0, nameExt, sizeof(nameExt), NULL), MA_SUCCESS);
+        CHECK(strcmp(nameExt, nameASIO) == 0);
+
+        CHECK_RESULT(ma_device_ext_get_channel_name(&device, ma_device_type_playback, 999, nameExt, sizeof(nameExt), &source), MA_INVALID_ARGS);
+        CHECK(source == ma_device_ext_source_none && nameExt[0] == '\0');
+    }
+
+    /* Buffer sizes. */
+    {
+        ma_device_ext_buffer_size_range range;
+
+        CHECK_RESULT(ma_device_ext_get_buffer_size_range(&device, &range, &source), MA_SUCCESS);
+        CHECK(source == ma_device_ext_source_backend);
+        CHECK(range.minSizeInFrames == 64 && range.maxSizeInFrames == 1024 && range.preferredSizeInFrames == 256 && range.granularity == 32);
+        CHECK(range.currentSizeInFrames == device.playback.internalPeriodSizeInFrames);
+    }
+
+    /* Latency. */
+    {
+        ma_uint32 inputExt, outputExt, inputASIO, outputASIO;
+
+        CHECK_RESULT(ma_asio_device_get_latency(&device, &inputASIO, &outputASIO), MA_SUCCESS);
+        CHECK_RESULT(ma_device_ext_get_latency(&device, &inputExt, &outputExt, &source), MA_SUCCESS);
+        CHECK(inputExt == inputASIO && outputExt == outputASIO && outputExt != 0);
+        CHECK(source == ma_device_ext_source_backend);
+    }
+
+    /* Clock sources. */
+    {
+        ma_device_ext_clock_source sourcesExt[MA_ASIO_MAX_CLOCK_SOURCES];
+        ma_asio_clock_source sourcesASIO[MA_ASIO_MAX_CLOCK_SOURCES];
+        ma_uint32 countExt = 0;
+        ma_uint32 countASIO = 0;
+
+        CHECK_RESULT(ma_asio_device_get_clock_sources(&device, sourcesASIO, MA_ASIO_MAX_CLOCK_SOURCES, &countASIO), MA_SUCCESS);
+        CHECK_RESULT(ma_device_ext_get_clock_sources(&device, sourcesExt, MA_ASIO_MAX_CLOCK_SOURCES, &countExt, &source), MA_SUCCESS);
+        CHECK(countExt == countASIO && countExt == 2);
+        CHECK(source == ma_device_ext_source_backend);
+        for (ma_uint32 i = 0; i < countExt && i < countASIO; i += 1) {
+            CHECK(sourcesExt[i].index == sourcesASIO[i].index && sourcesExt[i].isCurrent == sourcesASIO[i].isCurrent && strcmp(sourcesExt[i].name, sourcesASIO[i].name) == 0);
+        }
+
+        int setCountBefore = pSpec->setClockSourceCount;
+        CHECK_RESULT(ma_device_ext_set_clock_source(&device, 1), MA_SUCCESS);
+        CHECK(pSpec->setClockSourceCount == setCountBefore + 1);
+        CHECK_RESULT(ma_device_ext_set_clock_source(&device, 7), MA_INVALID_ARGS);
+    }
+
+    /* The settings window is the manufacturer's control panel. */
+    CHECK_RESULT(ma_device_ext_show_settings(&device), MA_SUCCESS);
+    CHECK(wait_for_count(&pSpec->controlPanelCount, 1));
+    CHECK(wait_for_control_panel(&device, MA_FALSE));
+
+    /* A driver which does not report dropouts: they are estimated from the timing of the callbacks: a gap of more than twice the two blocks ASIO keeps ahead. */
+    if (pDriver != NULL) {
+        ma_uint32 callbackCountBefore;
+        DWORD fourBlocksInMilliseconds = (4 * device.playback.internalPeriodSizeInFrames * 1000) / device.playback.internalSampleRate;
+
+        CHECK_RESULT(ma_device_ext_monitor_init(&device, ext_event_callback, &events, &monitor), MA_SUCCESS);
+        CHECK_RESULT(ma_device_ext_monitor_init(&device, ext_event_callback, &events, &monitor2), MA_BUSY);    /* One monitor per device. */
+        CHECK_RESULT(ma_device_start(&device), MA_SUCCESS);
+
+        pDriver->pump(8);
+        CHECK(ma_device_ext_monitor_get_dropout_count(&monitor) == 0);
+
+        Sleep(fourBlocksInMilliseconds + 30);    /* The computer was busy for longer than the driver had audio for. */
+        callbackCountBefore = state.callbackCount;
+        pDriver->pump(8);
+        CHECK(ma_device_ext_monitor_get_dropout_count(&monitor) == 1);
+        CHECK(events.counts[ma_device_ext_event_type_dropout] == 1);
+        CHECK(state.callbackCount > callbackCountBefore);   /* The application's own callback is still the one being served. */
+
+        /* Stopping and starting leaves a gap which is not a dropout. */
+        CHECK_RESULT(ma_device_stop(&device), MA_SUCCESS);
+        Sleep(fourBlocksInMilliseconds + 30);
+        CHECK_RESULT(ma_device_start(&device), MA_SUCCESS);
+        pDriver->pump(8);
+        CHECK(ma_device_ext_monitor_get_dropout_count(&monitor) == 1);
+
+        /* The other events of the driver come through. */
+        pDriver->sendMessage(kAsioLatenciesChanged, 0);
+        CHECK(events.counts[ma_device_ext_event_type_latency_changed] == 1);
+        pDriver->sendMessage(kAsioResyncRequest, 0);
+        CHECK(events.counts[ma_device_ext_event_type_resync] == 1);
+
+        CHECK_RESULT(ma_device_stop(&device), MA_SUCCESS);
+        ma_device_ext_monitor_uninit(&monitor);
+        CHECK(device.onData == data_callback);
+
+        pDriver->sendMessage(kAsioLatenciesChanged, 0);
+        CHECK(events.counts[ma_device_ext_event_type_latency_changed] == 1);    /* Detached. */
+    }
+
+    /* A driver which reports dropouts: its count is the one returned, and nothing is estimated on top. */
+    if (pDriver != NULL) {
+        pSpec->reportsOverload = true;
+        CHECK(ma_device_ext_get_source(&device, ma_device_ext_feature_dropouts) == ma_device_ext_source_backend);
+
+        ma_uint32 countBefore = ma_asio_device_get_dropout_count(&device);
+        LONG eventsBefore = events.counts[ma_device_ext_event_type_dropout];
+
+        CHECK_RESULT(ma_device_ext_monitor_init(&device, ext_event_callback, &events, &monitor), MA_SUCCESS);
+        CHECK(device.onData == data_callback);  /* The callbacks do not need to be timed. */
+
+        pDriver->sendMessage(kAsioOverload, 0);
+        pDriver->sendMessage(kAsioOverload, 0);
+        CHECK(ma_device_ext_monitor_get_dropout_count(&monitor) == countBefore + 2);
+        CHECK(events.counts[ma_device_ext_event_type_dropout] == eventsBefore + 2);
+
+        ma_device_ext_monitor_uninit(&monitor);
+        ma_device_ext_monitor_uninit(&monitor);     /* Twice is harmless. */
+    }
+
+    ma_device_uninit(&device);
+
+    /* A device which is gone gets clean refusals. */
+    CHECK(ma_device_ext_get_source(&device, ma_device_ext_feature_latency) == ma_device_ext_source_none);
+    CHECK_RESULT(ma_device_ext_show_settings(&device), MA_INVALID_OPERATION);
+    CHECK_RESULT(ma_device_ext_monitor_init(&device, NULL, NULL, &monitor), MA_INVALID_ARGS);
+
+    ma_context_uninit(&context);
+}
+
 static void test_fallback_to_another_backend()
 {
     ma_context context;
@@ -1730,6 +2484,9 @@ int main(int argc, char** argv)
 {
     (void)argc;
     (void)argv;
+
+    /* So that what was printed is not lost should a test crash. */
+    setvbuf(stdout, NULL, _IONBF, 0);
 
     CHECK(ma_asio_is_enabled() == MA_TRUE);
 
@@ -1764,6 +2521,10 @@ int main(int argc, char** argv)
     test_start_stop_and_driver_messages();
     test_driver_settings();
     test_control_panel();
+    test_limits_are_reported_cleanly();
+    test_restart();
+    test_events_and_hardware_controls();
+    test_portable_layer();
     test_fallback_to_another_backend();
 
     clear_specs();

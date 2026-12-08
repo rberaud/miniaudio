@@ -930,3 +930,11 @@ option(MINIAUDIO_ASIO "Build the ASIO backend. Requires MINIAUDIO_ASIO_SDK_DIR o
 if(MINIAUDIO_ASIO)
     add_subdirectory(extras/backends/asio)
 endif()
+
+
+# Device extras (optional, every platform): channel names, buffer sizes, latency, dropouts and the settings
+# window through one set of functions on every backend. See extras/device_ext/README.md.
+option(MINIAUDIO_DEVICE_EXT "Build the device extras layer." OFF)
+if(MINIAUDIO_DEVICE_EXT)
+    add_subdirectory(extras/device_ext)
+endif()

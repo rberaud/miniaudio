@@ -6,7 +6,9 @@ Demonstrates the ASIO backend, and doubles as a manual check against real hardwa
                                     and displays a peak meter for each input. Outputs stay silent.
     asio_example <index> <output>   Same, and plays a quiet sine wave on the given output channel (1 based).
 
-While a driver is open, typing p then Enter opens the control panel supplied by its manufacturer.
+While a driver is open, typing p then Enter opens the control panel supplied by its manufacturer. Change
+the buffer size or the sample rate in there and press Enter again: the driver is restarted by the backend
+and audio carries on with the new settings.
 
 This is a C program. Only miniaudio_asio.cpp needs to be compiled as C++.
 */
@@ -25,7 +27,24 @@ typedef struct
     ma_bool32 hasTone;
     ma_uint64 framesProcessed;                  /* Proof that the driver is actually calling us. */
     float inputPeaks[MAX_METERED_CHANNELS];     /* Written by the audio thread, read and reset by the main thread. Good enough for a meter. */
+    volatile int restartCount;                  /* Written by the event callback. */
+    volatile int isLost;
 } example_state;
+
+/* Called from one of the driver's threads. Only takes note of what happened, the main thread does the talking. */
+static void event_callback(ma_device* pDevice, ma_asio_event_type type, void* pUserData)
+{
+    example_state* pState = (example_state*)pUserData;
+
+    (void)pDevice;
+
+    if (type == ma_asio_event_type_restarted) {
+        pState->restartCount += 1;
+        pState->isLost = 0;
+    } else if (type == ma_asio_event_type_lost) {
+        pState->isLost = 1;
+    }
+}
 
 static void data_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma_uint32 frameCount)
 {
@@ -157,6 +176,7 @@ int main(int argc, char** argv)
     ma_uint32 inputLatency;
     ma_uint32 outputLatency;
     ma_bool32 hasInputs = MA_TRUE;
+    int restartCountSeen = 0;
     static example_state state;     /* Static so it is zero initialized. */
 
     if (!ma_asio_is_enabled()) {
@@ -233,6 +253,7 @@ int main(int argc, char** argv)
     ma_waveform_init(&sineConfig, &state.sine);
 
     ma_asio_device_get_latency(&device, &inputLatency, &outputLatency);
+    ma_asio_device_set_event_callback(&device, event_callback, &state);
 
     printf("Opened \"%s\"\n", device.playback.name);
     printf("  Inputs:       %u\n", hasInputs ? device.capture.channels : 0);
@@ -280,8 +301,17 @@ int main(int argc, char** argv)
             printf("  The driver's control panel is open.\n");
         }
 
-        if (ma_asio_device_is_reset_requested(&device)) {
-            printf("The driver settings have changed. Restart this program to apply them.\n");
+        if (state.isLost) {
+            printf("  The driver could not be restarted. Is the hardware still connected?\n");
+        } else if (state.restartCount != restartCountSeen) {
+            restartCountSeen = state.restartCount;
+            ma_asio_device_get_latency(&device, &inputLatency, &outputLatency);
+            printf("  The driver settings have changed and the driver was restarted: %u Hz, %u frames, latency %u in / %u out.\n",
+                device.playback.internalSampleRate, device.playback.internalPeriodSizeInFrames, inputLatency, outputLatency);
+        }
+
+        if (ma_asio_device_has_capability(&device, ma_asio_capability_dropout_reporting)) {
+            printf("  Dropouts reported by the driver: %u\n", ma_asio_device_get_dropout_count(&device));
         }
 
         printf("  Audio processed so far: %.1f seconds\n", (double)state.framesProcessed / device.sampleRate);

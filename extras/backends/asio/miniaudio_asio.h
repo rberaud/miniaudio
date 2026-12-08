@@ -37,7 +37,9 @@ Things to know
   - Channel counts. Set `playback.channels` / `capture.channels` to 0 in the device config to get every
     channel of the driver. If you ask for fewer channels than the driver has, the first N are used.
   - A duplex device must use the same ASIO driver for both capture and playback.
-  - An ASIO driver can only be opened once. A second device on the same driver fails with MA_BUSY.
+  - An ASIO driver can only be opened once. A second device on the same driver fails with MA_BUSY. An
+    application which needs both inputs and outputs of one interface must use a single duplex device, not a
+    playback device and a capture device.
   - At most MA_ASIO_MAX_DEVICES devices (on different drivers) can be open at the same time.
   - If no period size is requested in the device config, the driver's preferred buffer size is used (the
     one selected in the driver's control panel). Otherwise the closest size supported by the driver is used.
@@ -104,11 +106,116 @@ MA_API ma_bool32 ma_asio_device_is_control_panel_open(ma_device* pDevice);
 MA_API ma_result ma_asio_device_get_latency(ma_device* pDevice, ma_uint32* pInputLatencyInFrames, ma_uint32* pOutputLatencyInFrames);
 
 /*
-Returns MA_TRUE once the driver has asked to be reset, which happens when the user changes the sample rate
-or the buffer size from the driver's control panel, or when the hardware is reconfigured. The device keeps
-its current settings until it is uninitialized and initialized again, which is the application's decision.
+Restarting.
+
+An ASIO driver cannot change its sample rate or buffer size while it is open. When the user changes one in
+the driver's control panel, or the hardware is reconfigured, the driver asks its host to close it and open
+it again. This is called a reset request.
+
+By default the backend does this by itself: it reopens the driver with the settings the device was
+originally opened with, updates miniaudio's conversion to whatever the driver now runs at, and carries on.
+The application keeps the same device, the same format and sample rate on its side, and the same callback;
+audio is interrupted for the time the driver takes to reopen. The device's notification callback receives
+`ma_device_notification_type_rerouted`, as it does with miniaudio's own backends when the device under an
+application changes. An application which knows nothing about ASIO therefore has nothing to do.
+
+If the driver cannot be reopened, typically because the hardware was unplugged, the device goes silent:
+its data callback is no longer called. Starting the device again (ma_device_stop() then ma_device_start(),
+or ma_asio_device_restart()) tries to reopen the driver.
 */
+
+/* Returns MA_TRUE from the moment the driver asks for a reset until it has been restarted. */
 MA_API ma_bool32 ma_asio_device_is_reset_requested(ma_device* pDevice);
+
+/*
+Turns the automatic restart on or off. It is on by default. When off, a reset request only raises the flag
+above and the event below, and restarting is left to the application.
+*/
+MA_API ma_result ma_asio_device_set_automatic_restart(ma_device* pDevice, ma_bool32 isEnabled);
+
+/*
+Restarts the driver now, and waits for it. Returns MA_BUSY while the driver is showing a modal control
+panel. Must not be called from the data callback or from the event callback.
+*/
+MA_API ma_result ma_asio_device_restart(ma_device* pDevice);
+
+
+/*
+Events.
+
+Things the driver reports while it is running. The callback is called from whichever thread the driver
+reports from, which can be its audio thread: return quickly, and do not call any miniaudio or ma_asio
+function on the device from inside it. Setting a flag or posting to your own queue is the intended use.
+*/
+typedef enum
+{
+    ma_asio_event_type_dropout,         /* The driver could not keep up and audio was lost: a click or a gap. See ma_asio_device_get_dropout_count(). */
+    ma_asio_event_type_latency_changed, /* The latencies have changed. Read them again with ma_asio_device_get_latency(). */
+    ma_asio_event_type_resync,          /* The driver lost its synchronization and its sample position jumped. */
+    ma_asio_event_type_reset_requested, /* The driver wants to be restarted. */
+    ma_asio_event_type_restarted,       /* The driver has been restarted. Its sample rate, buffer size and latencies may be different. */
+    ma_asio_event_type_lost             /* The driver could not be restarted and the device is silent. */
+} ma_asio_event_type;
+
+typedef void (* ma_asio_event_proc)(ma_device* pDevice, ma_asio_event_type type, void* pUserData);
+
+/* Sets the function called for the events above. Pass NULL to remove it. */
+MA_API ma_result ma_asio_device_set_event_callback(ma_device* pDevice, ma_asio_event_proc onEvent, void* pUserData);
+
+/*
+Returns how many dropouts the driver has reported since the device was opened. Not every driver reports
+them, see ma_asio_capability_dropout_reporting: a count of 0 only means something with a driver that does.
+*/
+MA_API ma_uint32 ma_asio_device_get_dropout_count(ma_device* pDevice);
+
+/*
+Retrieves the driver's own clock: the number of frames it has processed since it was started, and the
+system time at which the block containing that frame began, in nanoseconds. This is what to synchronize
+other things against. Either output can be NULL. Returns MA_UNAVAILABLE when the driver is not running.
+*/
+MA_API ma_result ma_asio_device_get_sample_position(ma_device* pDevice, ma_uint64* pSamplePosition, ma_uint64* pSystemTimeInNanoseconds);
+
+
+/*
+Optional hardware controls.
+
+ASIO defines a few controls over the interface's own hardware. They are optional and most drivers do not
+implement them, their manufacturers preferring their own control application. Always check with
+ma_asio_device_has_capability() first. The functions return MA_NOT_IMPLEMENTED when the driver does not
+support them.
+*/
+typedef enum
+{
+    ma_asio_capability_input_monitor,       /* ma_asio_device_set_input_monitor() */
+    ma_asio_capability_input_gain,          /* ma_asio_device_set_channel_gain() on inputs */
+    ma_asio_capability_input_meter,         /* ma_asio_device_get_channel_meter() on inputs */
+    ma_asio_capability_output_gain,         /* ma_asio_device_set_channel_gain() on outputs */
+    ma_asio_capability_output_meter,        /* ma_asio_device_get_channel_meter() on outputs */
+    ma_asio_capability_dropout_reporting    /* The driver reports dropouts. */
+} ma_asio_capability;
+
+/* Gains and meter levels range from 0 (silence) to MA_ASIO_GAIN_MAX (+12 dB). MA_ASIO_GAIN_UNITY leaves the level unchanged. */
+#define MA_ASIO_GAIN_MAX    0x7FFFFFFF
+#define MA_ASIO_GAIN_UNITY  0x20000000
+
+#define MA_ASIO_PAN_LEFT    0
+#define MA_ASIO_PAN_CENTER  0x3FFFFFFF
+#define MA_ASIO_PAN_RIGHT   0x7FFFFFFF
+
+MA_API ma_bool32 ma_asio_device_has_capability(ma_device* pDevice, ma_asio_capability capability);
+
+/*
+Direct monitoring: asks the hardware to route an input straight to an output, without the delay of going
+through the computer. `inputChannel` is the 0 based input to monitor, or -1 for all of them.
+`outputChannel` is the first output of the pair to monitor on.
+*/
+MA_API ma_result ma_asio_device_set_input_monitor(ma_device* pDevice, ma_int32 inputChannel, ma_uint32 outputChannel, ma_uint32 gain, ma_uint32 pan, ma_bool32 isEnabled);
+
+/* Sets the hardware gain of an input (ma_device_type_capture) or an output (ma_device_type_playback). */
+MA_API ma_result ma_asio_device_set_channel_gain(ma_device* pDevice, ma_device_type deviceType, ma_uint32 channelIndex, ma_uint32 gain);
+
+/* Reads the hardware level meter of an input or an output. */
+MA_API ma_result ma_asio_device_get_channel_meter(ma_device* pDevice, ma_device_type deviceType, ma_uint32 channelIndex, ma_uint32* pLevel);
 
 
 /*
@@ -175,6 +282,9 @@ the count. Many simple interfaces have a single source, or report none at all.
 */
 MA_API ma_result ma_asio_get_clock_sources(ma_context* pContext, const ma_device_id* pDeviceID, ma_asio_clock_source* pClockSources, ma_uint32 clockSourceCap, ma_uint32* pClockSourceCount);
 MA_API ma_result ma_asio_device_get_clock_sources(ma_device* pDevice, ma_asio_clock_source* pClockSources, ma_uint32 clockSourceCap, ma_uint32* pClockSourceCount);
+
+/* Retrieves the version number of the driver, in whatever numbering its manufacturer uses. */
+MA_API ma_result ma_asio_get_driver_version(ma_context* pContext, const ma_device_id* pDeviceID, ma_int32* pVersion);
 
 /*
 Selects the clock source of an open device. Returns MA_INVALID_ARGS when the driver rejects the index. The

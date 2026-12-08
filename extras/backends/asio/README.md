@@ -74,17 +74,23 @@ channels, meters every input and can play a tone on a chosen output.
 | Devices | Each installed ASIO driver appears once as a playback device and once as a capture device, with the same ID. |
 | Channels | Set `playback.channels` / `capture.channels` to 0 to get every channel of the driver. Asking for fewer uses the first N. |
 | Duplex | Capture and playback must be on the same driver. |
-| One driver, one device | An ASIO driver can only be opened once. A second device on the same driver fails with `MA_BUSY`. |
+| One driver, one device | An ASIO driver can only be opened once. A second device on the same driver fails with `MA_BUSY`, and the first one is not disturbed. To use the inputs and the outputs of one interface, open a single duplex device rather than a playback device and a capture device. |
 | Several drivers | Up to `MA_ASIO_MAX_DEVICES` (4) devices on different drivers can be open at once. |
 | Buffer size | With no period size in the device config, the size chosen in the driver's control panel is used. Otherwise the closest size the driver supports. |
 | Sample rate | A rate the driver supports is applied to the driver. Otherwise the driver keeps its rate and miniaudio resamples. |
 | Default device | ASIO has no default driver. With no device ID, the first driver which actually opens is used, which skips drivers whose hardware is unplugged. |
-| Settings changed by the user | When the user changes the rate or buffer size in the driver's panel, `ma_asio_device_is_reset_requested()` becomes true. Uninitialize and reinitialize the device to apply. |
+| Settings changed by the user | When the user changes the rate or buffer size in the driver's panel, the backend restarts the driver by itself and audio carries on. The application keeps its device, format, sample rate and callback, and receives `ma_device_notification_type_rerouted`. The user's choice wins over the buffer size and rate the application asked for. |
+| Hardware unplugged | The device goes silent. Stopping and starting it again reopens the driver once the hardware is back. |
+| Loopback | Not supported by ASIO. `ma_device_init()` returns `MA_DEVICE_TYPE_NOT_SUPPORTED`. |
+| Share mode | ASIO is always exclusive. Both share modes are accepted. |
+| Notifications | `started`, `stopped` and `rerouted` are sent. ASIO has no way of knowing about unplugging or a change of default device, so the others are not. |
 
 ### Driver settings
 
 miniaudio's own API has no notion of the things below, so they are extra functions declared in
-`miniaudio_asio.h`. They exist on every platform: where ASIO is not available they return
+`miniaudio_asio.h`. An application which also runs on other backends or platforms can use the
+[device extras](../../device_ext/README.md) instead: the same information through functions which work on
+any device, with the driver's answers on ASIO and stand-ins elsewhere. They exist on every platform: where ASIO is not available they return
 `MA_INVALID_OPERATION`, so code using them stays portable. Do not call them from inside the data callback.
 
 | Function | What it gives |
@@ -95,7 +101,18 @@ miniaudio's own API has no notion of the things below, so they are extra functio
 | `ma_asio_device_set_clock_source()` | Selects a clock source. |
 | `ma_asio_device_get_latency()` | The input and output latency reported by the driver. |
 | `ma_asio_device_show_control_panel()` | Opens the manufacturer's settings window. See below. |
-| `ma_asio_device_is_reset_requested()` | Whether the driver wants to be reopened after a settings change. |
+| `ma_asio_device_set_event_callback()` | Calls a function when the driver reports a dropout, a change of latency, a loss of synchronization, a reset request, a restart, or the loss of the driver. |
+| `ma_asio_device_get_dropout_count()` | How many times the driver reported it could not keep up (clicks, gaps). |
+| `ma_asio_device_get_sample_position()` | The driver's own clock: frames processed and the matching system time. |
+| `ma_asio_device_set_automatic_restart()`, `ma_asio_device_restart()`, `ma_asio_device_is_reset_requested()` | For applications which prefer to decide themselves when the driver is restarted after a settings change. |
+| `ma_asio_device_has_capability()` | Whether the driver has the optional hardware controls below, and whether it reports dropouts. |
+| `ma_asio_device_set_input_monitor()` | Direct monitoring of an input on an output, done by the hardware. |
+| `ma_asio_device_set_channel_gain()`, `ma_asio_device_get_channel_meter()` | Hardware gain and level meter of an input or output. |
+| `ma_asio_get_driver_version()` | The driver's version number. |
+
+The hardware controls are optional in ASIO and most drivers do not implement them: check with
+`ma_asio_device_has_capability()`, and expect `MA_NOT_IMPLEMENTED`. They have only been tested against the
+simulated driver.
 
 The three `ma_asio_get_*()` queries take a context and a device ID, and work on any enumerated driver
 whether it is open or not. Each also has a `ma_asio_device_get_*()` form taking an open device.
@@ -111,6 +128,7 @@ not open itself is outside of ASIO, and has to be launched by the application li
 
 - Big-endian and DSD sample types are not supported (they do not occur with PCM drivers on Windows).
 - All channels of one direction must use the same sample type, which is the case for every driver we know of.
+- DSD audio, time code and transport control are not exposed.
 - There is no way to select a channel offset (for example "inputs 5 to 8 only"): open more channels and
   ignore the ones you do not need.
 - Full duplex goes through miniaudio's own duplex ring buffer, like every other callback based backend in
@@ -129,8 +147,9 @@ into the backend and checks, sample by sample, that audio reaches the right chan
 every supported sample type, in playback, capture and duplex, up to 30 channels, including duplex with a
 different number of inputs and outputs (4 in / 6 out for example). It also covers channel
 count, sample rate and buffer size negotiation, several devices at once, unplugged drivers, error paths,
-the driver settings functions, a control panel which stays open (modal), and the threading rule described
-below.
+the driver settings functions, a control panel which stays open (modal), the restart after a change of
+settings (including unplugged hardware coming back), events, hardware controls, the limits of ASIO seen
+through miniaudio's API, what the device extras layer answers on an ASIO device, and the threading rule described below.
 
 To check against real hardware, build with `-DMINIAUDIO_BUILD_EXAMPLES=ON` and run `miniaudio_asio_example`.
 
